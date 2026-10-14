@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codeit"
+version = "0.1.0"
+description = "A from-scratch agentic coding harness for local LLMs"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2",
+]
+
+[project.scripts]
+codeit = "codeit.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Model-backed tests must never run by default (AGENTS.md: no test may need a live server).
+# `pytest -m live` overrides this because a later -m wins.
+addopts = "-m 'not live'"
+markers = ["live: needs a running vLLM or Ollama server"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
