@@ -46,6 +46,9 @@ class Step(BaseModel):
     # Stored with tokens_per_sec so the rate can be recomputed and checked.
     completion_tokens: int | None = None
     tokens_per_sec: float | None = None
+    # Which parse path produced parsed_action — Phase 5's constrained-decoding ablation
+    # counts these. Optional so Phase 0 stub traces remain valid.
+    parse_path: Literal["constrained", "unconstrained", "fallback", "failed"] | None = None
 
 
 class End(BaseModel):

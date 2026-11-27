@@ -33,7 +33,7 @@ def test_stub_loop_failure_leaves_error_trace(tmp_path):
 
 
 def test_cli_edit_runs_stub_loop_and_prints_trace_path(tmp_path, capsys):
-    assert main(["edit", "do a thing", "--trace-dir", str(tmp_path)]) == 0
+    assert main(["edit", "do a thing", "--backend", "stub", "--trace-dir", str(tmp_path)]) == 0
 
     printed = Path(capsys.readouterr().out.strip())
     assert printed.parent == tmp_path
