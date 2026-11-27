@@ -39,6 +39,15 @@ comment on *why* this approach over the alternative. The author is reading this 
 from it. Comments that restate the code are noise; comments that capture a design tradeoff
 are the value.
 
+## Phase Workflow
+
+**Plan first, then wait for scrutiny.** When starting a new phase, do **not** ask the author
+to answer a questionnaire or author a proposal from scratch. Instead, generate a concrete plan
+for the phase (design, module/file changes, key tradeoffs, and verification against the
+README's exit criteria) and stop for the author to scrutinize and approve it before writing
+implementation code. Where a design choice has meaningful alternatives, make a recommendation
+and briefly state the tradeoff so the author can challenge or adjust it during review.
+
 ---
 
 ## Environment
