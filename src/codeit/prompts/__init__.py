@@ -9,7 +9,14 @@ from __future__ import annotations
 from importlib.resources import files
 
 
-def load_prompt(name: str) -> str:
-    """Load `prompts/{name}.txt`. `name` is the version id (e.g. ``system_v1``)."""
+def load_prompt(name: str, **variables: str) -> str:
+    """Load `prompts/{name}.txt`. `name` is the version id (e.g. ``system_v2``).
+
+    Optional keyword variables substitute placeholders like `{edit_file_spec}`
+    without touching literal JSON braces in the template.
+    """
     path = files("codeit.prompts").joinpath(f"{name}.txt")
-    return path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    for key, value in variables.items():
+        text = text.replace(f"{{{key}}}", value)
+    return text

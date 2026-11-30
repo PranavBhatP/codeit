@@ -1,0 +1,5 @@
+{
+  "id": "fix_empty_input",
+  "instruction": "Fix average() in stats.py so it returns 0.0 for an empty list instead of raising ZeroDivisionError.",
+  "verify_argv": ["pytest", "-q"]
+}

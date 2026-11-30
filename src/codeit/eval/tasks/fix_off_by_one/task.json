@@ -1,0 +1,5 @@
+{
+  "id": "fix_off_by_one",
+  "instruction": "Fix the off-by-one bug in paginate() in paginate.py so all tests in test_paginate.py pass.",
+  "verify_argv": ["pytest", "-q"]
+}

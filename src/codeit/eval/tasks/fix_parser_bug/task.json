@@ -1,0 +1,5 @@
+{
+  "id": "fix_parser_bug",
+  "instruction": "Fix parse_kv() in kv.py so values containing '=' are preserved instead of raising ValueError.",
+  "verify_argv": ["pytest", "-q"]
+}

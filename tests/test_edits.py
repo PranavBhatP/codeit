@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from codeit.actions import (
+    EditFileSearchReplace,
+    EditFileUdiff,
+    EditFileWholeFile,
+    action_json_schema,
+    parse_action,
+)
+from codeit.tools import Workspace, dispatch_action, get_edit_strategy
+
+
+def _make_repo(tmp_path: Path, files: dict[str, str]) -> Workspace:
+    for rel, content in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    return Workspace(tmp_path)
+
+
+def test_search_replace_valid_and_failed_leaves_clean_tree(tmp_path: Path) -> None:
+    ws = _make_repo(tmp_path, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    strategy = get_edit_strategy("search_replace")
+
+    # Failed edit (no match) leaves tree clean.
+    bad = dispatch_action(
+        ws,
+        EditFileSearchReplace(
+            action="edit_file", path="calc.py", old_string="not here", new_string="x"
+        ),
+        edit_strategy=strategy,
+    )
+    assert not bad.ok
+    assert ws.is_clean()
+
+    # Valid edit produces exact git diff.
+    good = dispatch_action(
+        ws,
+        EditFileSearchReplace(
+            action="edit_file",
+            path="calc.py",
+            old_string="return a - b",
+            new_string="return a + b",
+        ),
+        edit_strategy=strategy,
+    )
+    assert good.ok
+    diff = ws.diff()
+    assert "-    return a - b" in diff
+    assert "+    return a + b" in diff
+
+
+def test_search_replace_rejects_ambiguous_match(tmp_path: Path) -> None:
+    ws = _make_repo(tmp_path, {"dup.py": "x = 1\nx = 1\n"})
+    res = dispatch_action(
+        ws,
+        EditFileSearchReplace(
+            action="edit_file", path="dup.py", old_string="x = 1", new_string="x = 2"
+        ),
+        edit_strategy=get_edit_strategy("search_replace"),
+    )
+    assert not res.ok
+    assert "matched 2 times" in res.output
+    assert ws.is_clean()
+
+
+def test_udiff_valid_and_failed_leaves_clean_tree(tmp_path: Path) -> None:
+    ws = _make_repo(tmp_path, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    strategy = get_edit_strategy("udiff")
+
+    # Bad hunk fails cleanly without modifying disk.
+    bad_diff = (
+        "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n"
+        " def add(a, b):\n-    return 999\n+    return 0\n"
+    )
+    bad = dispatch_action(
+        ws,
+        EditFileUdiff(action="edit_file", diff=bad_diff),
+        edit_strategy=strategy,
+    )
+    assert not bad.ok
+    assert ws.is_clean()
+
+    # Path escape rejected.
+    escape = dispatch_action(
+        ws,
+        EditFileUdiff(
+            action="edit_file",
+            diff="--- a/../evil.py\n+++ b/../evil.py\n@@ -1 +1 @@\n-a\n+b\n",
+        ),
+        edit_strategy=strategy,
+    )
+    assert not escape.ok
+    assert ws.is_clean()
+
+    # Valid udiff applies cleanly.
+    good_diff = (
+        "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n"
+        " def add(a, b):\n-    return a - b\n+    return a + b\n"
+    )
+    good = dispatch_action(
+        ws,
+        EditFileUdiff(action="edit_file", diff=good_diff),
+        edit_strategy=strategy,
+    )
+    assert good.ok
+    assert "+    return a + b" in ws.diff()
+
+
+def test_whole_file_valid_and_failed_leaves_clean_tree(tmp_path: Path) -> None:
+    ws = _make_repo(tmp_path, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    strategy = get_edit_strategy("whole_file")
+
+    empty = dispatch_action(
+        ws,
+        EditFileWholeFile(action="edit_file", path="calc.py", content=""),
+        edit_strategy=strategy,
+    )
+    assert not empty.ok
+    assert ws.is_clean()
+
+    good = dispatch_action(
+        ws,
+        EditFileWholeFile(
+            action="edit_file",
+            path="calc.py",
+            content="def add(a, b):\n    return a + b\n",
+        ),
+        edit_strategy=strategy,
+    )
+    assert good.ok
+    assert "+    return a + b" in ws.diff()
+
+
+def test_schema_and_parser_parameterized_by_edit_strategy() -> None:
+    udiff_schema = action_json_schema("udiff")
+    assert "EditFileUdiff" in udiff_schema["$defs"]
+    assert "EditFileSearchReplace" not in udiff_schema["$defs"]
+
+    whole_schema = action_json_schema("whole_file")
+    assert "EditFileWholeFile" in whole_schema["$defs"]
+
+    act_u, path_u = parse_action(
+        '{"action":"edit_file","diff":"--- a/f\\n+++ b/f\\n"}',
+        schema_constrained=True,
+        edit_strategy="udiff",
+    )
+    assert isinstance(act_u, EditFileUdiff)
+    assert path_u == "constrained"
+
+    act_w, path_w = parse_action(
+        '{"action":"edit_file","path":"f.py","content":"x = 1\\n"}',
+        schema_constrained=True,
+        edit_strategy="whole_file",
+    )
+    assert isinstance(act_w, EditFileWholeFile)
+    assert path_w == "constrained"

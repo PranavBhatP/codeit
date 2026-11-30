@@ -13,7 +13,12 @@ from typing import Literal
 
 from pydantic import ValidationError
 
-from codeit.actions.schema import Action, parse_action_strict
+from codeit.actions.schema import (
+    DEFAULT_EDIT_STRATEGY,
+    Action,
+    EditStrategyName,
+    parse_action_strict,
+)
 
 ParsePath = Literal["constrained", "unconstrained", "fallback", "failed"]
 
@@ -21,9 +26,9 @@ ParsePath = Literal["constrained", "unconstrained", "fallback", "failed"]
 _JSON_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
 
 
-def _try_strict(text: str) -> Action | None:
+def _try_strict(text: str, edit_strategy: EditStrategyName) -> Action | None:
     try:
-        return parse_action_strict(text)
+        return parse_action_strict(text, edit_strategy=edit_strategy)
     except (ValidationError, json.JSONDecodeError, ValueError):
         return None
 
@@ -38,7 +43,12 @@ def _extract_json_object(text: str) -> str | None:
     return match.group(0) if match else None
 
 
-def parse_action(text: str, *, schema_constrained: bool) -> tuple[Action | None, ParsePath]:
+def parse_action(
+    text: str,
+    *,
+    schema_constrained: bool,
+    edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+) -> tuple[Action | None, ParsePath]:
     """Parse model text into an Action.
 
     Returns (action_or_none, path). `schema_constrained` is whether the backend
@@ -48,7 +58,7 @@ def parse_action(text: str, *, schema_constrained: bool) -> tuple[Action | None,
     if not text or not text.strip():
         return None, "failed"
 
-    action = _try_strict(text.strip())
+    action = _try_strict(text.strip(), edit_strategy)
     if action is not None:
         return action, "constrained" if schema_constrained else "unconstrained"
 
@@ -56,7 +66,7 @@ def parse_action(text: str, *, schema_constrained: bool) -> tuple[Action | None,
     if extracted is None:
         return None, "failed"
 
-    action = _try_strict(extracted)
+    action = _try_strict(extracted, edit_strategy)
     if action is not None:
         return action, "fallback"
 

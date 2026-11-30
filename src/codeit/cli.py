@@ -3,7 +3,9 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from codeit import __version__
-from codeit.harness.loop import run_model_loop, run_stub_loop
+from codeit.actions import DEFAULT_EDIT_STRATEGY
+from codeit.eval import format_report, run_eval
+from codeit.harness.loop import DEFAULT_MAX_STEPS, run_model_loop, run_stub_loop
 from codeit.llm import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
@@ -13,6 +15,35 @@ from codeit.llm import (
     VllmBackend,
 )
 
+_EDIT_STRATEGIES = ("search_replace", "udiff", "whole_file")
+
+
+def _add_backend_args(parser: argparse.ArgumentParser, *, allow_stub: bool) -> None:
+    choices = ("stub", "ollama", "vllm") if allow_stub else ("ollama", "vllm")
+    parser.add_argument("--trace-dir", type=Path, default=Path("traces"))
+    parser.add_argument(
+        "--backend",
+        choices=choices,
+        default="ollama",
+        help="model backend to use",
+    )
+    parser.add_argument("--model", default=None, help="override the backend's default model id")
+    parser.add_argument("--base-url", default=None, help="override the backend's base URL")
+    parser.add_argument(
+        "--edit-strategy",
+        choices=_EDIT_STRATEGIES,
+        default=DEFAULT_EDIT_STRATEGY,
+        help="edit_file format (search_replace, udiff, or whole_file)",
+    )
+    parser.add_argument(
+        "--no-constrain",
+        action="store_true",
+        help="do not send a JSON schema (fallback parser still runs)",
+    )
+    parser.add_argument("--prompt-version", default=None)
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -21,24 +52,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"codeit {__version__}")
     sub = parser.add_subparsers(dest="command")
+
     edit = sub.add_parser("edit", help="run the agent on a single instruction")
     edit.add_argument("instruction")
-    edit.add_argument("--trace-dir", type=Path, default=Path("traces"))
     edit.add_argument(
-        "--backend",
-        choices=("stub", "ollama", "vllm"),
-        default="ollama",
-        help="stub keeps the Phase 0 canned loop; ollama/vllm call a local server",
+        "--repo",
+        type=Path,
+        default=Path("."),
+        help="target git repository (default: current directory)",
     )
-    edit.add_argument("--model", default=None, help="override the backend's default model id")
-    edit.add_argument("--base-url", default=None, help="override the backend's base URL")
-    edit.add_argument(
-        "--no-constrain",
-        action="store_true",
-        help="do not send a JSON schema (fallback parser still runs)",
+    _add_backend_args(edit, allow_stub=True)
+
+    ev = sub.add_parser("eval", help="run the benchmark suite and print a trace-backed report")
+    _add_backend_args(ev, allow_stub=False)
+    ev.add_argument(
+        "--tasks-dir",
+        type=Path,
+        default=None,
+        help="override the directory of benchmark task fixtures",
     )
-    edit.add_argument("--prompt-version", default="system_v1")
-    edit.add_argument("--max-tokens", type=int, default=512)
     return parser
 
 
@@ -69,13 +101,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.instruction,
                 args.trace_dir,
                 backend,
+                repo_dir=args.repo,
+                edit_strategy=args.edit_strategy,
                 prompt_version=args.prompt_version,
                 constrain=not args.no_constrain,
                 max_tokens=args.max_tokens,
+                max_steps=args.max_steps,
             )
         finally:
             backend.close()
         print(path)
+    elif args.command == "eval":
+        backend = _make_backend(args)
+        try:
+            results = run_eval(
+                backend=backend,
+                trace_dir=args.trace_dir,
+                tasks_dir=args.tasks_dir,
+                edit_strategy=args.edit_strategy,
+                prompt_version=args.prompt_version,
+                constrain=not args.no_constrain,
+                max_tokens=args.max_tokens,
+                max_steps=args.max_steps,
+            )
+        finally:
+            backend.close()
+        print(format_report(results))
     else:
         parser.print_help()
     return 0

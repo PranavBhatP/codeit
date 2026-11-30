@@ -2,7 +2,8 @@
 
 Discriminated on `action` so constrained decoders get a clear branch after the tag,
 rather than an untagged anyOf that stays ambiguous until late in the token stream.
-No execute() methods here: Phase 1 only validates what the model *says*.
+The `edit_file` variant is parameterized by edit strategy so constrained decoding
+only exposes fields for the active strategy (Phase 5 ablation axis).
 """
 
 from __future__ import annotations
@@ -10,6 +11,9 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter
+
+EditStrategyName = Literal["search_replace", "udiff", "whole_file"]
+DEFAULT_EDIT_STRATEGY: EditStrategyName = "search_replace"
 
 
 class ReadFile(BaseModel):
@@ -31,14 +35,30 @@ class Search(BaseModel):
     path: str | None = None
 
 
-class EditFile(BaseModel):
-    # search_replace shape only; udiff / whole_file are Phase 2 strategy plugs and a
-    # Phase 5 ablation axis — don't bake them into the schema yet.
+class EditFileSearchReplace(BaseModel):
     action: Literal["edit_file"]
     thought: str | None = None
     path: str
     old_string: str
     new_string: str
+
+
+class EditFileUdiff(BaseModel):
+    action: Literal["edit_file"]
+    thought: str | None = None
+    # Unified diff (git diff format) applied via `git apply`.
+    diff: str
+
+
+class EditFileWholeFile(BaseModel):
+    action: Literal["edit_file"]
+    thought: str | None = None
+    path: str
+    content: str
+
+
+# Keep EditFile as an alias for the default strategy (Phase 1 compatibility).
+EditFile = EditFileSearchReplace
 
 
 class RunCommand(BaseModel):
@@ -55,21 +75,57 @@ class Done(BaseModel):
     summary: str | None = None
 
 
-Action = Annotated[
-    ReadFile | Search | EditFile | RunCommand | Done,
+SearchReplaceAction = Annotated[
+    ReadFile | Search | EditFileSearchReplace | RunCommand | Done,
+    Field(discriminator="action"),
+]
+UdiffAction = Annotated[
+    ReadFile | Search | EditFileUdiff | RunCommand | Done,
+    Field(discriminator="action"),
+]
+WholeFileAction = Annotated[
+    ReadFile | Search | EditFileWholeFile | RunCommand | Done,
     Field(discriminator="action"),
 ]
 
-_action_adapter: TypeAdapter[Action] = TypeAdapter(Action)
+Action = (
+    ReadFile
+    | Search
+    | EditFileSearchReplace
+    | EditFileUdiff
+    | EditFileWholeFile
+    | RunCommand
+    | Done
+)
+
+_ADAPTERS: dict[EditStrategyName, TypeAdapter[Any]] = {
+    "search_replace": TypeAdapter(SearchReplaceAction),
+    "udiff": TypeAdapter(UdiffAction),
+    "whole_file": TypeAdapter(WholeFileAction),
+}
 
 
-def parse_action_strict(data: str | dict[str, Any]) -> Action:
+def _get_adapter(edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY) -> TypeAdapter[Any]:
+    try:
+        return _ADAPTERS[edit_strategy]
+    except KeyError as exc:
+        raise ValueError(f"unknown edit strategy: {edit_strategy!r}") from exc
+
+
+def parse_action_strict(
+    data: str | dict[str, Any],
+    *,
+    edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+) -> Action:
     """Validate a JSON string or dict as exactly one Action. Raises ValidationError."""
+    adapter = _get_adapter(edit_strategy)
     if isinstance(data, str):
-        return _action_adapter.validate_json(data)
-    return _action_adapter.validate_python(data)
+        return adapter.validate_json(data)
+    return adapter.validate_python(data)
 
 
-def action_json_schema() -> dict[str, Any]:
+def action_json_schema(
+    edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+) -> dict[str, Any]:
     """JSON Schema for constrained decoding. Same shape both backends receive."""
-    return _action_adapter.json_schema()
+    return _get_adapter(edit_strategy).json_schema()

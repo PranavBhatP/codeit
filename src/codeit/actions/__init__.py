@@ -1,8 +1,13 @@
 from codeit.actions.parse import ParsePath, parse_action
 from codeit.actions.schema import (
+    DEFAULT_EDIT_STRATEGY,
     Action,
     Done,
     EditFile,
+    EditFileSearchReplace,
+    EditFileUdiff,
+    EditFileWholeFile,
+    EditStrategyName,
     ReadFile,
     RunCommand,
     Search,
@@ -12,8 +17,13 @@ from codeit.actions.schema import (
 
 __all__ = [
     "Action",
+    "DEFAULT_EDIT_STRATEGY",
     "Done",
     "EditFile",
+    "EditFileSearchReplace",
+    "EditFileUdiff",
+    "EditFileWholeFile",
+    "EditStrategyName",
     "ParsePath",
     "ReadFile",
     "RunCommand",
