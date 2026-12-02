@@ -1,10 +1,19 @@
 import argparse
+import shlex
 from collections.abc import Sequence
 from pathlib import Path
 
 from codeit import __version__
 from codeit.actions import DEFAULT_EDIT_STRATEGY
 from codeit.eval import format_report, run_eval
+from codeit.harness.budget import (
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    DEFAULT_MAX_EDIT_RETRIES,
+    DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_MAX_WALL_TIME_S,
+    BudgetConfig,
+)
 from codeit.harness.loop import DEFAULT_MAX_STEPS, run_model_loop, run_stub_loop
 from codeit.llm import (
     DEFAULT_OLLAMA_MODEL,
@@ -14,8 +23,10 @@ from codeit.llm import (
     OllamaBackend,
     VllmBackend,
 )
+from codeit.tools import DEFAULT_RETRIEVAL_MODE
 
 _EDIT_STRATEGIES = ("search_replace", "udiff", "whole_file")
+_RETRIEVAL_MODES = ("tree_sitter", "grep")
 
 
 def _add_backend_args(parser: argparse.ArgumentParser, *, allow_stub: bool) -> None:
@@ -36,6 +47,12 @@ def _add_backend_args(parser: argparse.ArgumentParser, *, allow_stub: bool) -> N
         help="edit_file format (search_replace, udiff, or whole_file)",
     )
     parser.add_argument(
+        "--retrieval",
+        choices=_RETRIEVAL_MODES,
+        default=DEFAULT_RETRIEVAL_MODE,
+        help="search backend (tree_sitter symbol search or plain grep)",
+    )
+    parser.add_argument(
         "--no-constrain",
         action="store_true",
         help="do not send a JSON schema (fallback parser still runs)",
@@ -43,6 +60,20 @@ def _add_backend_args(parser: argparse.ArgumentParser, *, allow_stub: bool) -> N
     parser.add_argument("--prompt-version", default=None)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
+    parser.add_argument("--max-edit-retries", type=int, default=DEFAULT_MAX_EDIT_RETRIES)
+    parser.add_argument("--max-total-tokens", type=int, default=DEFAULT_MAX_TOTAL_TOKENS)
+    parser.add_argument("--max-wall-time", type=float, default=DEFAULT_MAX_WALL_TIME_S)
+    parser.add_argument("--max-context-tokens", type=int, default=DEFAULT_MAX_CONTEXT_TOKENS)
+
+
+def _budget_from_args(args: argparse.Namespace) -> BudgetConfig:
+    return BudgetConfig(
+        max_steps=args.max_steps,
+        max_edit_retries=args.max_edit_retries,
+        max_total_tokens=args.max_total_tokens,
+        max_wall_time_s=args.max_wall_time,
+        max_context_tokens=args.max_context_tokens,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -60,6 +91,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("."),
         help="target git repository (default: current directory)",
+    )
+    edit.add_argument(
+        "--verify",
+        default=None,
+        help='verification command run after edits, e.g. --verify "pytest -q"',
     )
     _add_backend_args(edit, allow_stub=True)
 
@@ -96,6 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(run_stub_loop(args.instruction, args.trace_dir))
             return 0
         backend = _make_backend(args)
+        verify_argv = shlex.split(args.verify) if args.verify else None
         try:
             path = run_model_loop(
                 args.instruction,
@@ -103,10 +140,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 backend,
                 repo_dir=args.repo,
                 edit_strategy=args.edit_strategy,
+                retrieval=args.retrieval,
+                verify_argv=verify_argv,
                 prompt_version=args.prompt_version,
                 constrain=not args.no_constrain,
                 max_tokens=args.max_tokens,
                 max_steps=args.max_steps,
+                budget=_budget_from_args(args),
             )
         finally:
             backend.close()
@@ -119,10 +159,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 trace_dir=args.trace_dir,
                 tasks_dir=args.tasks_dir,
                 edit_strategy=args.edit_strategy,
+                retrieval=args.retrieval,
                 prompt_version=args.prompt_version,
                 constrain=not args.no_constrain,
                 max_tokens=args.max_tokens,
                 max_steps=args.max_steps,
+                budget=_budget_from_args(args),
             )
         finally:
             backend.close()

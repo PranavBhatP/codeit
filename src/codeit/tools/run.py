@@ -93,6 +93,9 @@ def _scrub_env() -> dict[str, str]:
     parts = path.split(os.pathsep) if path else []
     if venv_bin not in parts:
         env["PATH"] = f"{venv_bin}{os.pathsep}{path}" if path else venv_bin
+    # Avoid stale .pyc bytecode when an edit and re-test happen within the same second
+    # with identical file size (e.g. `a * b` -> `a + b`), and keep __pycache__ out of git.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 

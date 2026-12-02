@@ -1,4 +1,4 @@
-"""Minimal benchmark runner for Phase 2 (scaled up in Phase 5).
+"""Minimal benchmark runner for Phase 2–3 (scaled up in Phase 5).
 
 Each fixture under `eval/tasks/<id>/` is stored as plain tracked files (avoiding
 nested `.git` / submodule footguns in the outer repo). Before each run, the runner
@@ -18,8 +18,10 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from codeit.actions import DEFAULT_EDIT_STRATEGY, EditStrategyName
-from codeit.harness.loop import DEFAULT_MAX_STEPS, run_model_loop
+from codeit.harness.budget import DEFAULT_MAX_STEPS, BudgetConfig
+from codeit.harness.loop import run_model_loop
 from codeit.llm import Backend
+from codeit.tools import DEFAULT_RETRIEVAL_MODE, RetrievalMode
 
 DEFAULT_TASKS_DIR = Path(__file__).parent / "tasks"
 
@@ -109,10 +111,13 @@ def run_eval_task(
     backend: Backend,
     trace_dir: Path,
     edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+    retrieval: RetrievalMode = DEFAULT_RETRIEVAL_MODE,
     prompt_version: str | None = None,
     constrain: bool = True,
     max_tokens: int = 512,
     max_steps: int = DEFAULT_MAX_STEPS,
+    budget: BudgetConfig | None = None,
+    enable_verify_loop: bool = True,
 ) -> EvalResult:
     with tempfile.TemporaryDirectory(prefix=f"codeit-eval-{task.id}-") as tmp:
         repo_dir = Path(tmp)
@@ -123,10 +128,13 @@ def run_eval_task(
             backend,
             repo_dir=repo_dir,
             edit_strategy=edit_strategy,
+            retrieval=retrieval,
+            verify_argv=task.verify_argv if enable_verify_loop else None,
             prompt_version=prompt_version,
             constrain=constrain,
             max_tokens=max_tokens,
             max_steps=max_steps,
+            budget=budget,
             config_extra={"eval_task_id": task.id},
         )
         code, output = _run_verify(repo_dir, task.verify_argv)
@@ -145,10 +153,13 @@ def run_eval(
     trace_dir: Path,
     tasks_dir: Path | None = None,
     edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+    retrieval: RetrievalMode = DEFAULT_RETRIEVAL_MODE,
     prompt_version: str | None = None,
     constrain: bool = True,
     max_tokens: int = 512,
     max_steps: int = DEFAULT_MAX_STEPS,
+    budget: BudgetConfig | None = None,
+    enable_verify_loop: bool = True,
 ) -> list[EvalResult]:
     tasks = discover_tasks(tasks_dir)
     return [
@@ -157,10 +168,13 @@ def run_eval(
             backend=backend,
             trace_dir=trace_dir,
             edit_strategy=edit_strategy,
+            retrieval=retrieval,
             prompt_version=prompt_version,
             constrain=constrain,
             max_tokens=max_tokens,
             max_steps=max_steps,
+            budget=budget,
+            enable_verify_loop=enable_verify_loop,
         )
         for task in tasks
     ]

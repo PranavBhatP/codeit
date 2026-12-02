@@ -169,7 +169,7 @@ def test_eval_runner_and_trace_backed_report(tmp_path: Path) -> None:
             json.dumps({"action": "done", "summary": "gave up"}),
         ]
     )
-    results = run_eval(backend=backend, trace_dir=tmp_path)
+    results = run_eval(backend=backend, trace_dir=tmp_path, enable_verify_loop=False)
     backend.close()
 
     assert len(results) == 3

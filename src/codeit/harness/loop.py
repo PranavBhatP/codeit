@@ -2,7 +2,10 @@
 
 Phase 1 (`repo_dir=None`): one model turn that emits a schema-valid action (no tool exec).
 Phase 2 (`repo_dir` set): bounded multi-turn loop executing real tools inside a clean
-git working copy, logging every step to JSONL.
+git working copy.
+Phase 3: automatic post-edit verification, done gating, explicit multi-dimensional
+budgets, ContextManager (token accounting + head/tail truncation + stale eviction),
+and tree-sitter symbol retrieval.
 """
 
 from __future__ import annotations
@@ -13,19 +16,35 @@ from typing import Any
 
 from codeit.actions import (
     DEFAULT_EDIT_STRATEGY,
+    Action,
     Done,
+    EditFileSearchReplace,
+    EditFileUdiff,
+    EditFileWholeFile,
     EditStrategyName,
+    ReadFile,
+    RunCommand,
+    Search,
     action_json_schema,
     parse_action,
 )
+from codeit.harness.budget import DEFAULT_MAX_STEPS, BudgetConfig, BudgetTracker
+from codeit.harness.context import ContextManager
 from codeit.harness.trace import ToolResult, Trace
+from codeit.harness.verify import run_verification
 from codeit.llm import Backend
 from codeit.prompts import load_prompt
-from codeit.tools import Workspace, dispatch_action, get_edit_strategy
+from codeit.tools import (
+    DEFAULT_RETRIEVAL_MODE,
+    RetrievalMode,
+    Workspace,
+    dispatch_action,
+    get_edit_strategy,
+)
 
 PROMPT_VERSION = "system_v1"
 PHASE2_PROMPT_VERSION = "system_v2"
-DEFAULT_MAX_STEPS = 8
+PHASE3_PROMPT_VERSION = "system_v3"
 
 # Canned (action, result) pairs standing in for model output when --backend stub.
 _FAKE_STEPS = [
@@ -33,6 +52,35 @@ _FAKE_STEPS = [
     ({"action": "edit_file", "path": "example.py"}, "edit applied"),
     ({"action": "done"}, "finished"),
 ]
+
+
+def _summarize_turn(
+    step_idx: int,
+    action: Action | None,
+    tool_result: ToolResult,
+    verify_result: ToolResult | None,
+) -> str:
+    if action is None:
+        return f"step {step_idx}: parse_error"
+    if isinstance(action, ReadFile):
+        desc = f"read_file({action.path})"
+    elif isinstance(action, Search):
+        desc = f"search({action.query!r})"
+    elif isinstance(action, (EditFileSearchReplace, EditFileWholeFile)):
+        desc = f"edit_file({action.path})"
+    elif isinstance(action, EditFileUdiff):
+        desc = "edit_file(udiff)"
+    elif isinstance(action, RunCommand):
+        desc = f"run_command({action.argv[:2]})"
+    elif isinstance(action, Done):
+        desc = "done"
+    else:
+        desc = action.action
+    status = "ok" if tool_result.ok else "fail"
+    if verify_result is not None:
+        v_status = "PASS" if verify_result.ok else "FAIL"
+        return f"step {step_idx}: {desc} -> {status} | verify={v_status}"
+    return f"step {step_idx}: {desc} -> {status}"
 
 
 def run_stub_loop(
@@ -64,25 +112,29 @@ def run_model_loop(
     *,
     repo_dir: Path | None = None,
     edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+    retrieval: RetrievalMode = DEFAULT_RETRIEVAL_MODE,
+    verify_argv: list[str] | None = None,
     prompt_version: str | None = None,
     constrain: bool = True,
     temperature: float = 0.0,
     max_tokens: int = 512,
     max_steps: int = DEFAULT_MAX_STEPS,
+    budget: BudgetConfig | None = None,
     require_clean: bool = True,
     config_extra: dict[str, Any] | None = None,
 ) -> Path:
     """Run the model loop and return the path of its JSONL trace.
 
     When `repo_dir` is None, runs in Phase 1 emit-only single-turn mode.
-    When `repo_dir` is provided, executes tools against that git working copy for up
-    to `max_steps` turns until the model emits `done`.
+    When `repo_dir` is provided, executes tools against that git working copy with
+    explicit budgets, context management, and optional automatic verification.
     """
     strategy = get_edit_strategy(edit_strategy)
     resolved_prompt = prompt_version or (
-        PHASE2_PROMPT_VERSION if repo_dir is not None else PROMPT_VERSION
+        PHASE3_PROMPT_VERSION if repo_dir is not None else PROMPT_VERSION
     )
     schema = action_json_schema(edit_strategy=edit_strategy) if constrain else None
+    budget_cfg = budget or BudgetConfig(max_steps=max_steps)
 
     workspace = Workspace(repo_dir) if repo_dir is not None else None
     config: dict[str, Any] = {
@@ -91,9 +143,16 @@ def run_model_loop(
         "model": getattr(backend, "model", None),
         "prompt_version": resolved_prompt,
         "edit_strategy": edit_strategy,
+        "retrieval": retrieval,
         "constrain": constrain,
-        "max_steps": max_steps if workspace is not None else 1,
+        "max_steps": budget_cfg.max_steps if workspace is not None else 1,
+        "max_edit_retries": budget_cfg.max_edit_retries,
+        "max_total_tokens": budget_cfg.max_total_tokens,
+        "max_wall_time_s": budget_cfg.max_wall_time_s,
+        "max_context_tokens": budget_cfg.max_context_tokens,
     }
+    if verify_argv:
+        config["verify_argv"] = verify_argv
     if workspace is not None:
         config["repo_dir"] = str(workspace.root)
         config["head_sha"] = workspace.head_sha()
@@ -101,10 +160,6 @@ def run_model_loop(
         config.update(config_extra)
 
     system = load_prompt(resolved_prompt, edit_file_spec=strategy.prompt_spec)
-    messages: list[dict[str, str]] = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": instruction},
-    ]
 
     with Trace(trace_dir, config=config) as trace:
         if workspace is not None and require_clean:
@@ -121,6 +176,10 @@ def run_model_loop(
 
         # Phase 1 emit-only path: single turn, no tool execution.
         if workspace is None:
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": instruction},
+            ]
             completion = backend.complete(
                 messages,
                 schema=schema,
@@ -160,14 +219,40 @@ def run_model_loop(
                 trace.finish("error", "failed to parse action from model output")
             return trace.path
 
-        # Phase 2 multi-turn tool-execution loop.
-        for _ in range(max_steps):
+        # Phase 3 verification + context-managed multi-turn loop.
+        tracker = BudgetTracker(budget_cfg)
+        ctx = ContextManager(
+            system,
+            instruction,
+            max_context_tokens=budget_cfg.max_context_tokens,
+        )
+        last_verify_passed = False
+
+        while True:
+            exhausted = tracker.exhausted_reason()
+            if exhausted is not None:
+                trace.finish("budget_exhausted", exhausted)
+                return trace.path
+
+            messages, est_tokens, evicted_now, ctx_exhausted = ctx.build_messages()
+            if ctx_exhausted:
+                trace.finish(
+                    "context_exhausted",
+                    f"context ~{est_tokens} tokens exceeds "
+                    f"max_context_tokens={budget_cfg.max_context_tokens}",
+                )
+                return trace.path
+
+            step_idx = tracker.steps_used
             completion = backend.complete(
                 messages,
                 schema=schema,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
+            ctx.calibrate(completion.prompt_tokens)
+            tracker.record_step(completion.prompt_tokens, completion.completion_tokens)
+
             if not completion.ok:
                 trace.log_step(
                     prompt_tokens=completion.prompt_tokens,
@@ -178,6 +263,8 @@ def run_model_loop(
                     completion_tokens=completion.completion_tokens,
                     tokens_per_sec=completion.tokens_per_sec,
                     parse_path="failed",
+                    context_tokens_est=est_tokens,
+                    evicted_steps=evicted_now,
                 )
                 trace.finish("error", completion.error)
                 return trace.path
@@ -204,12 +291,85 @@ def run_model_loop(
                     completion_tokens=completion.completion_tokens,
                     tokens_per_sec=completion.tokens_per_sec,
                     parse_path=parse_path,
+                    context_tokens_est=est_tokens,
+                    evicted_steps=evicted_now,
                 )
-                messages.append({"role": "assistant", "content": completion.text or ""})
-                messages.append({"role": "user", "content": err_result.output})
+                obs = f"{err_result.output}\n\n{tracker.status_line(est_tokens)}"
+                ctx.add_turn(
+                    step=step_idx,
+                    assistant_content=completion.text or "",
+                    observation_content=obs,
+                    summary=_summarize_turn(step_idx, None, err_result, None),
+                )
                 continue
 
-            tool_result = dispatch_action(workspace, action, edit_strategy=strategy)
+            tool_result = dispatch_action(
+                workspace,
+                action,
+                edit_strategy=strategy,
+                retrieval=retrieval,
+            )
+            verify_result: ToolResult | None = None
+
+            # Auto-verify after any successful edit so the model gets immediate test feedback.
+            if (
+                isinstance(action, (EditFileSearchReplace, EditFileUdiff, EditFileWholeFile))
+                and tool_result.ok
+                and verify_argv
+            ):
+                verify_result = run_verification(workspace, verify_argv)
+                last_verify_passed = verify_result.ok
+                if not verify_result.ok:
+                    tracker.record_failed_verify()
+
+            # Gate `done` on verification when verify_argv is configured — prevents premature
+            # exits (e.g. emitting done without editing or after a broken edit).
+            if isinstance(action, Done):
+                if not verify_argv or last_verify_passed:
+                    trace.log_step(
+                        prompt_tokens=completion.prompt_tokens,
+                        raw_completion=completion.text,
+                        parsed_action=action.model_dump(),
+                        tool_result=tool_result,
+                        wall_time_s=completion.wall_time_s,
+                        completion_tokens=completion.completion_tokens,
+                        tokens_per_sec=completion.tokens_per_sec,
+                        parse_path=parse_path,
+                        verify_result=verify_result,
+                        context_tokens_est=est_tokens,
+                        evicted_steps=evicted_now,
+                    )
+                    trace.finish("ok")
+                    return trace.path
+
+                verify_result = run_verification(workspace, verify_argv)
+                last_verify_passed = verify_result.ok
+                if verify_result.ok:
+                    trace.log_step(
+                        prompt_tokens=completion.prompt_tokens,
+                        raw_completion=completion.text,
+                        parsed_action=action.model_dump(),
+                        tool_result=tool_result,
+                        wall_time_s=completion.wall_time_s,
+                        completion_tokens=completion.completion_tokens,
+                        tokens_per_sec=completion.tokens_per_sec,
+                        parse_path=parse_path,
+                        verify_result=verify_result,
+                        context_tokens_est=est_tokens,
+                        evicted_steps=evicted_now,
+                    )
+                    trace.finish("ok")
+                    return trace.path
+
+                tracker.record_failed_verify()
+                tool_result = ToolResult(
+                    ok=False,
+                    output=(
+                        "Cannot finish yet: verification failed. "
+                        "Inspect the error, revise your edit, and retry."
+                    ),
+                )
+
             trace.log_step(
                 prompt_tokens=completion.prompt_tokens,
                 raw_completion=completion.text,
@@ -219,18 +379,19 @@ def run_model_loop(
                 completion_tokens=completion.completion_tokens,
                 tokens_per_sec=completion.tokens_per_sec,
                 parse_path=parse_path,
-            )
-            if isinstance(action, Done):
-                trace.finish("ok")
-                return trace.path
-
-            messages.append({"role": "assistant", "content": completion.text or ""})
-            messages.append(
-                {
-                    "role": "user",
-                    "content": f"Tool result (ok={tool_result.ok}):\n{tool_result.output}",
-                }
+                verify_result=verify_result,
+                context_tokens_est=est_tokens,
+                evicted_steps=evicted_now,
             )
 
-        trace.finish("budget_exhausted", f"reached max_steps={max_steps}")
-    return trace.path
+            obs_parts = [f"Tool result (ok={tool_result.ok}):\n{tool_result.output}"]
+            if verify_result is not None:
+                v_label = "PASSED" if verify_result.ok else "FAILED"
+                obs_parts.append(f"Verification ({v_label}):\n{verify_result.output}")
+            obs_parts.append(tracker.status_line(est_tokens))
+            ctx.add_turn(
+                step=step_idx,
+                assistant_content=completion.text or "",
+                observation_content="\n\n".join(obs_parts),
+                summary=_summarize_turn(step_idx, action, tool_result, verify_result),
+            )

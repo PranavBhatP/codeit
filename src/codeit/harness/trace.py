@@ -49,12 +49,20 @@ class Step(BaseModel):
     # Which parse path produced parsed_action — Phase 5's constrained-decoding ablation
     # counts these. Optional so Phase 0 stub traces remain valid.
     parse_path: Literal["constrained", "unconstrained", "fallback", "failed"] | None = None
+    # Phase 3: automatic post-edit verification result and context accounting.
+    # Optional with defaults so Phase 0-2 trace files stay 100% readable.
+    verify_result: ToolResult | None = None
+    context_tokens_est: int | None = None
+    evicted_steps: int = 0
+
+
+EndStatus = Literal["ok", "error", "budget_exhausted", "context_exhausted"]
 
 
 class End(BaseModel):
     type: Literal["end"] = "end"
     end_time: datetime
-    status: Literal["ok", "error", "budget_exhausted"]
+    status: EndStatus
     error: str | None = None
 
 
@@ -101,7 +109,7 @@ class Trace:
         self._next_step += 1
 
     def finish(
-        self, status: Literal["ok", "error", "budget_exhausted"] = "ok", error: str | None = None
+        self, status: EndStatus = "ok", error: str | None = None
     ) -> None:
         if self._finished:
             return

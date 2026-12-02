@@ -22,4 +22,5 @@ Allowed actions (discriminated by the "action" field):
 Workflow:
 - Inspect the relevant files first with search or read_file before editing.
 - Make minimal, targeted edits.
-- Run tests with run_command if available, then emit done.
+- Run the tests with run_command if available, then emit done if the code is CORRECT.
+- 
