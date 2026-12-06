@@ -13,21 +13,31 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 
-from codeit.actions import DEFAULT_EDIT_STRATEGY, EditStrategyName
+from codeit.actions import EditStrategyName
 from codeit.harness.budget import DEFAULT_MAX_STEPS, BudgetConfig
 from codeit.harness.loop import run_model_loop
+from codeit.harness.router import (
+    DEFAULT_ROUTER_BACKEND,
+    DEFAULT_RUN_MODE,
+    RouterBackend,
+    RunMode,
+)
+from codeit.harness.trace import EvalOutcome, append_eval_outcome
 from codeit.llm import Backend
-from codeit.tools import DEFAULT_RETRIEVAL_MODE, RetrievalMode
+from codeit.tools import RetrievalMode
 
 DEFAULT_TASKS_DIR = Path(__file__).parent / "tasks"
 
 
 class EvalTask(BaseModel):
     id: str
+    category: str = "bug_fix"
     instruction: str
     verify_argv: list[str]
     fixture_dir: Path
@@ -35,20 +45,29 @@ class EvalTask(BaseModel):
 
 class EvalResult(BaseModel):
     task_id: str
+    category: str = "bug_fix"
     passed: bool
     trace_path: Path
     verify_exit_code: int
     verify_output: str
 
 
-def discover_tasks(tasks_dir: Path | None = None) -> list[EvalTask]:
+def discover_tasks(
+    tasks_dir: Path | None = None,
+    *,
+    task_ids: Sequence[str] | None = None,
+) -> list[EvalTask]:
     root = tasks_dir or DEFAULT_TASKS_DIR
+    wanted = set(task_ids) if task_ids is not None else None
     tasks: list[EvalTask] = []
     for task_json in sorted(root.glob("*/task.json")):
         data = json.loads(task_json.read_text(encoding="utf-8"))
+        if wanted is not None and data["id"] not in wanted:
+            continue
         tasks.append(
             EvalTask(
                 id=data["id"],
+                category=data.get("category", "bug_fix"),
                 instruction=data["instruction"],
                 verify_argv=data["verify_argv"],
                 fixture_dir=task_json.parent,
@@ -110,15 +129,25 @@ def run_eval_task(
     *,
     backend: Backend,
     trace_dir: Path,
-    edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
-    retrieval: RetrievalMode = DEFAULT_RETRIEVAL_MODE,
+    mode: RunMode = DEFAULT_RUN_MODE,
+    router_backend: RouterBackend = DEFAULT_ROUTER_BACKEND,
+    edit_strategy: EditStrategyName | None = None,
+    retrieval: RetrievalMode | None = None,
     prompt_version: str | None = None,
     constrain: bool = True,
-    max_tokens: int = 512,
+    max_tokens: int | None = None,
     max_steps: int = DEFAULT_MAX_STEPS,
     budget: BudgetConfig | None = None,
     enable_verify_loop: bool = True,
+    config_extra: dict[str, Any] | None = None,
 ) -> EvalResult:
+    merged_extra: dict[str, Any] = {
+        "eval_task_id": task.id,
+        "eval_task_category": task.category,
+    }
+    if config_extra:
+        merged_extra.update(config_extra)
+
     with tempfile.TemporaryDirectory(prefix=f"codeit-eval-{task.id}-") as tmp:
         repo_dir = Path(tmp)
         _init_temp_repo(task.fixture_dir, repo_dir)
@@ -127,6 +156,8 @@ def run_eval_task(
             trace_dir,
             backend,
             repo_dir=repo_dir,
+            mode=mode,
+            router_backend=router_backend,
             edit_strategy=edit_strategy,
             retrieval=retrieval,
             verify_argv=task.verify_argv if enable_verify_loop else None,
@@ -135,12 +166,27 @@ def run_eval_task(
             max_tokens=max_tokens,
             max_steps=max_steps,
             budget=budget,
-            config_extra={"eval_task_id": task.id},
+            config_extra=merged_extra,
         )
         code, output = _run_verify(repo_dir, task.verify_argv)
+
+    passed = code == 0
+    # Append the oracle verdict directly into the trace file so `--report-from` can
+    # reproduce every benchmark table from `.jsonl` files on disk alone.
+    append_eval_outcome(
+        trace_path,
+        EvalOutcome(
+            task_id=task.id,
+            category=task.category,
+            passed=passed,
+            verify_exit_code=code,
+            verify_output=output[:2_000],
+        ),
+    )
     return EvalResult(
         task_id=task.id,
-        passed=(code == 0),
+        category=task.category,
+        passed=passed,
         trace_path=trace_path,
         verify_exit_code=code,
         verify_output=output,
@@ -152,21 +198,27 @@ def run_eval(
     backend: Backend,
     trace_dir: Path,
     tasks_dir: Path | None = None,
-    edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
-    retrieval: RetrievalMode = DEFAULT_RETRIEVAL_MODE,
+    task_ids: Sequence[str] | None = None,
+    mode: RunMode = DEFAULT_RUN_MODE,
+    router_backend: RouterBackend = DEFAULT_ROUTER_BACKEND,
+    edit_strategy: EditStrategyName | None = None,
+    retrieval: RetrievalMode | None = None,
     prompt_version: str | None = None,
     constrain: bool = True,
-    max_tokens: int = 512,
+    max_tokens: int | None = None,
     max_steps: int = DEFAULT_MAX_STEPS,
     budget: BudgetConfig | None = None,
     enable_verify_loop: bool = True,
+    config_extra: dict[str, Any] | None = None,
 ) -> list[EvalResult]:
-    tasks = discover_tasks(tasks_dir)
+    tasks = discover_tasks(tasks_dir, task_ids=task_ids)
     return [
         run_eval_task(
             task,
             backend=backend,
             trace_dir=trace_dir,
+            mode=mode,
+            router_backend=router_backend,
             edit_strategy=edit_strategy,
             retrieval=retrieval,
             prompt_version=prompt_version,
@@ -175,6 +227,7 @@ def run_eval(
             max_steps=max_steps,
             budget=budget,
             enable_verify_loop=enable_verify_loop,
+            config_extra=config_extra,
         )
         for task in tasks
     ]

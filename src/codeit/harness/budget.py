@@ -11,7 +11,14 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from codeit.harness.guards import (
+    DEFAULT_MAX_CONSECUTIVE_EDIT_FAILURES,
+    DEFAULT_MAX_CONSECUTIVE_PARSE_ERRORS,
+    DEFAULT_MAX_IDENTICAL_ACTIONS,
+    DEFAULT_MAX_OSCILLATIONS,
+)
 
 DEFAULT_MAX_STEPS = 8
 DEFAULT_MAX_EDIT_RETRIES = 3
@@ -21,14 +28,19 @@ DEFAULT_MAX_CONTEXT_TOKENS = 3_500
 
 
 class BudgetConfig(BaseModel):
-    max_steps: int = DEFAULT_MAX_STEPS
+    max_steps: int = Field(default=DEFAULT_MAX_STEPS, gt=0)
     # Failed post-edit verifications allowed; Phase 5 ablates this over {1, 3, 6}.
-    max_edit_retries: int = DEFAULT_MAX_EDIT_RETRIES
-    max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
-    max_wall_time_s: float = DEFAULT_MAX_WALL_TIME_S
+    max_edit_retries: int = Field(default=DEFAULT_MAX_EDIT_RETRIES, gt=0)
+    max_total_tokens: int = Field(default=DEFAULT_MAX_TOTAL_TOKENS, gt=0)
+    max_wall_time_s: float = Field(default=DEFAULT_MAX_WALL_TIME_S, gt=0)
     # Fits comfortably inside Ollama's default 4096 num_ctx on 6GB VRAM with ~500
     # tokens of headroom for completion generation.
-    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS
+    max_context_tokens: int = Field(default=DEFAULT_MAX_CONTEXT_TOKENS, gt=0)
+    # Phase 4 loop guard caps.
+    max_identical_actions: int = Field(default=DEFAULT_MAX_IDENTICAL_ACTIONS, ge=2)
+    max_oscillations: int = Field(default=DEFAULT_MAX_OSCILLATIONS, ge=2)
+    max_consecutive_edit_failures: int = Field(default=DEFAULT_MAX_CONSECUTIVE_EDIT_FAILURES, ge=2)
+    max_consecutive_parse_errors: int = Field(default=DEFAULT_MAX_CONSECUTIVE_PARSE_ERRORS, ge=2)
 
 
 class BudgetTracker:

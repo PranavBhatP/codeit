@@ -54,9 +54,11 @@ class Step(BaseModel):
     verify_result: ToolResult | None = None
     context_tokens_est: int | None = None
     evicted_steps: int = 0
+    # Phase 4: loop-guard nudge/halt annotation (None when guard did not fire).
+    guard_event: str | None = None
 
 
-EndStatus = Literal["ok", "error", "budget_exhausted", "context_exhausted"]
+EndStatus = Literal["ok", "error", "budget_exhausted", "context_exhausted", "loop_detected"]
 
 
 class End(BaseModel):
@@ -64,9 +66,27 @@ class End(BaseModel):
     end_time: datetime
     status: EndStatus
     error: str | None = None
+    # Phase 4: failure taxonomy category when the run ended in failure.
+    failure_category: str | None = None
 
 
-TraceRecord = Annotated[Header | Step | End, Field(discriminator="type")]
+class EvalOutcome(BaseModel):
+    """Oracle verification verdict appended to eval traces only.
+
+    Keeping the oracle outcome inside the `.jsonl` trace makes every eval trace
+    self-contained on disk so Phase 5's `--report-from` can reproduce every table
+    without a separate manifest file that could drift.
+    """
+
+    type: Literal["eval"] = "eval"
+    task_id: str
+    category: str = "bug_fix"
+    passed: bool
+    verify_exit_code: int
+    verify_output: str = ""
+
+
+TraceRecord = Annotated[Header | Step | End | EvalOutcome, Field(discriminator="type")]
 _record_adapter: TypeAdapter[TraceRecord] = TypeAdapter(TraceRecord)
 
 
@@ -109,11 +129,22 @@ class Trace:
         self._next_step += 1
 
     def finish(
-        self, status: EndStatus = "ok", error: str | None = None
+        self,
+        status: EndStatus = "ok",
+        error: str | None = None,
+        *,
+        failure_category: str | None = None,
     ) -> None:
         if self._finished:
             return
-        self._write(End(end_time=_now(), status=status, error=error))
+        self._write(
+            End(
+                end_time=_now(),
+                status=status,
+                error=error,
+                failure_category=failure_category,
+            )
+        )
         self._finished = True
         self._file.close()
 
@@ -129,16 +160,27 @@ class Trace:
         # A traceback escaping the loop is a bug (AGENTS.md), so record it in the trace
         # before it propagates. Returning None lets the exception continue.
         if exc is not None:
-            self.finish("error", f"{type(exc).__name__}: {exc}")
+            self.finish(
+                "error",
+                f"{type(exc).__name__}: {exc}",
+                failure_category="runtime_error",
+            )
         else:
             self.finish("ok")
 
 
-def read_trace(path: Path) -> list[Header | Step | End]:
+def append_eval_outcome(path: Path, outcome: EvalOutcome) -> None:
+    """Append an `EvalOutcome` record to an already-closed eval trace file."""
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(outcome.model_dump_json() + "\n")
+        fh.flush()
+
+
+def read_trace(path: Path) -> list[Header | Step | End | EvalOutcome]:
     """Parse a trace file. A truncated last line (a killed process) is dropped, but a
     malformed line anywhere else raises, because that means a real bug."""
     lines = path.read_text(encoding="utf-8").splitlines()
-    records: list[Header | Step | End] = []
+    records: list[Header | Step | End | EvalOutcome] = []
     for i, line in enumerate(lines):
         try:
             records.append(_record_adapter.validate_json(line))

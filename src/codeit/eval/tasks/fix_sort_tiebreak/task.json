@@ -1,0 +1,6 @@
+{
+  "id": "fix_sort_tiebreak",
+  "category": "bug_fix",
+  "instruction": "Fix schedule_tasks() in scheduler.py so tasks are sorted by highest priority first, breaking ties by earliest created_at (smallest integer) first.",
+  "verify_argv": ["pytest", "-q"]
+}

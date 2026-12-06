@@ -1,0 +1,6 @@
+{
+  "id": "add_type_hints_vec",
+  "category": "type_hints",
+  "instruction": "Add complete parameter and return type annotations to dot(), scale(), and norm() in vec.py using list[float] and float.",
+  "verify_argv": ["pytest", "-q"]
+}

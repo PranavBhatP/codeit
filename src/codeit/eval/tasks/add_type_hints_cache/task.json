@@ -1,0 +1,6 @@
+{
+  "id": "add_type_hints_cache",
+  "category": "type_hints",
+  "instruction": "Add complete parameter and return type annotations to all methods of BoundedCache in cache.py (keys are str, values are int, get returns int | None).",
+  "verify_argv": ["pytest", "-q"]
+}

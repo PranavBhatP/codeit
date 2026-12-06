@@ -167,17 +167,151 @@ files on disk.
 
 ## Deliverables Checklist
 
-- [ ] CLI (`codeit edit "<instruction>"`, `codeit eval`)
-- [ ] Action schema + constrained decoding + fallback parser
-- [ ] Tools: read / search / edit / run / done
-- [ ] Pluggable edit strategies (search_replace / udiff / whole_file)
-- [ ] Context manager with token accounting
-- [ ] Verification + bounded retry loop
-- [ ] Trace logging (JSONL) for every run
-- [ ] Benchmark suite + eval runner + sweep support
-- [ ] Failure taxonomy table
-- [ ] README with architecture + results + design-decision writeup
+- [x] CLI (`codeit edit "<instruction>"`, `codeit eval`, `codeit eval --sweep`, `codeit eval --report-from`)
+- [x] Action schema + constrained decoding + fallback parser
+- [x] Tools: read / search / edit / run / done
+- [x] Pluggable edit strategies (search_replace / udiff / whole_file) + pre-apply AST validation
+- [x] Context manager with token accounting, head/tail truncation, and stale-turn eviction
+- [x] Verification + bounded retry loop + loop guards
+- [x] Self-contained trace logging (JSONL) for every run
+- [x] 15-task benchmark suite + eval runner + OFAT ablation & resumable model sweep support
+- [x] Deterministic trace-backed failure taxonomy table
+- [x] README with architecture + design-decision writeup + reproducible benchmark commands
 - [ ] (Stretch) Go scheduling proxy in front of vLLM
+
+---
+
+## Architecture
+
+`codeit` keeps the entire agent loop, context budgeting, edit validation, and trace logging in plain Python 3.12 with zero agent frameworks:
+
+```text
+CLI (codeit edit / codeit eval --sweep)
+  └─► harness/loop.py (bounded multi-turn loop + run-level git rollback)
+        ├─► harness/budget.py   (steps, retries, total tokens, wall time, context cap)
+        ├─► harness/context.py  (server-calibrated token est., head/tail truncation, eviction)
+        ├─► harness/guards.py   (thought-free fingerprinting, identical/oscillation/thrash halts)
+        ├─► llm/{ollama,vllm}.py (OpenAI-compatible HTTP + JSON Schema constrained decoding)
+        ├─► actions/{schema,parse}.py (Pydantic discriminated union + tolerant fallback parser)
+        ├─► tools/dispatch.py
+        │     ├─► read.py        (1-indexed windowing, 8KB cap, missing-file path hints)
+        │     ├─► retrieval.py   (tree-sitter symbol search + grep fallback) / search.py
+        │     ├─► edits/         (search_replace | udiff | whole_file + ast.parse + per-file rollback)
+        │     └─► run.py         (accident containment: no shell, argv, cwd pin, scrubbed env, deny-list)
+        ├─► harness/verify.py   (auto post-edit verification + done gating)
+        └─► harness/trace.py    (JSONL: Header, Step*, End, optional EvalOutcome)
+              └─► eval/{runner,sweep,taxonomy,report}.py (reproducible tables strictly from traces)
+```
+
+---
+
+## Design Decisions: `codeit` vs. Aider & OpenHands
+
+| Dimension | Aider / OpenHands | `codeit` | Why `codeit` diverges |
+|---|---|---|---|
+| **Edit formats** | **Aider** selects a model-specific edit format per frontier model (search/replace, udiff, whole-file). | Exposes `search_replace`, `udiff`, and `whole_file` behind one `EditStrategy` protocol and parameterizes the JSON Schema per strategy. | For quantized 3B–7B models, edit-format reliability is an *empirical question*, not a settled assumption — keeping all three intact makes edit format a clean Phase 5 ablation axis. |
+| **Codebase retrieval** | **Aider** builds an in-memory `tree-sitter` symbol + reference graph, runs PageRank seeded by chat context, and injects a token-capped repo map into the prompt every turn. | On-demand `tree-sitter` symbol search (`retrieval.py`, falling back to `search.py` grep), with **no** upfront repo map in the initial prompt. | On a 3,500-token `max_context_tokens` ceiling (6GB VRAM), a persistent 500–1,000 token repo map consumes 15–30% of the entire window on every turn. Keeping the initial prompt minimal (~300 tokens) and pulling symbols on demand trades 1 exploration turn for KV-cache headroom. *(An in-memory symbol index in host RAM eliminates disk re-parsing, while still letting the model fetch only the slice it needs.)* |
+| **Execution safety** | **OpenHands** isolates tool execution inside Docker containers. | Honest **accident containment** (`shell=False`, `argv` lists, pinned `cwd`, scrubbed env, 30s timeout, command deny-list) + clean-tree git rollback. | Docker isolation adds container startup latency and operational overhead disproportionate to running local `pytest` on trusted benchmark repos. The threat model is explicitly documented as stopping a confused 3B–7B model from accidental damage, *not* defending against adversarial code. |
+| **Observability & eval** | **OpenHands** maintains a typed event stream across runtime and agent processes. | Flat newline-delimited JSON (`traces/*.jsonl`) flushed per step, with an `EvalOutcome` record appended on eval runs. | One self-contained file per run makes debugging (`jq`), crash recovery (truncated last line tolerated), deterministic failure-taxonomy classification (`eval/taxonomy.py`), and offline table regeneration (`--report-from`) trivial with zero database or external manifest. |
+| **Action grammar** | Free-form tool calls or markdown code blocks parsed post-hoc. | One Pydantic-discriminated JSON action per turn, enforced via vLLM `guided_json` / Ollama `format`, with a measured fallback parser. | Small models degrade sharply on multi-action batches and malformed JSON; constraining decoding eliminates most format errors while logging `parse_path` lets the ablation measure the exact gain. |
+
+---
+
+## Benchmark Suite & Reproducing Results
+
+`codeit` evaluates on **15 self-authored Python tasks** (`src/codeit/eval/tasks/`) with deterministic `pytest` oracles across five categories:
+- **Bug fixes (5):** `fix_empty_input`, `fix_off_by_one`, `fix_parser_bug`, `fix_mutable_default`, `fix_sort_tiebreak`
+- **Type hints (3):** `add_type_hints_vec`, `add_type_hints_cache`, `add_type_hints_flags`
+- **Helper extraction (2):** `extract_normalize_helper`, `extract_money_validator`
+- **Multi-file refactors (3):** `refactor_rename_multi_file`, `refactor_to_dataclass`, `refactor_dispatch_ops`
+- **API & docstrings (2):** `api_add_backoff_param`, `api_structured_result`
+
+**Methodological notes:**
+- **Why self-authored over SWE-bench-lite:** Quantized 3B–7B models sit near the noise floor on SWE-bench-lite, hiding harness-level differences. Self-authored tasks cleanly separate edit-format, retrieval, retry, and grammar effects — at the tradeoff of not being directly comparable to published SWE-bench leaderboards.
+- **OFAT ablation:** `--sweep ablation` holds the baseline (`search_replace`, `tree_sitter`, `max_edit_retries=3`, `constrain=True`) fixed and varies one axis at a time (7 unique configs × 15 tasks = 105 runs instead of 540 in a full Cartesian grid).
+- **Quantization confounding:** Comparing 3B-AWQ (vLLM) against 7B-Q4_K_M (Ollama) changes model size, quantization scheme, and serving engine simultaneously; treat model-sweep numbers as end-to-end 6GB-card serving-point comparisons rather than pure parameter-scaling curves.
+
+### Running the Sweeps & Regenerating Tables
+
+All benchmark tables are generated exclusively from `.jsonl` trace files on disk (never hand-assembled):
+
+```bash
+# 1. Harness ablation sweep (7 OFAT configs x 15 tasks) on one local server
+codeit eval --sweep ablation --backend ollama --sweep-dir traces/sweep-ablation --resume
+
+# 2. Model/backend sweep on a single 6GB GPU (run one server at a time into the same dir)
+codeit eval --sweep models --backend vllm --sweep-dir traces/sweep-models --resume
+# ...stop vLLM, start Ollama...
+codeit eval --sweep models --backend ollama --sweep-dir traces/sweep-models --resume
+
+# 3. Reproduce every Markdown table (Model Comparison, 4 Ablations, Categories, Failure Taxonomy)
+#    purely from trace files on disk — zero LLM calls:
+codeit eval --report-from traces/sweep-ablation
+codeit eval --report-from traces/sweep-models
+```
+
+### Harness Ablation Results (`ollama / qwen2.5-coder:3b`, RTX 3050 6GB)
+
+Generated directly from `traces/sweep-ablation/` (105 runs, ~16 min wall time) via `codeit eval --report-from traces/sweep-ablation`:
+
+#### Ablation: Edit Format
+
+| edit_strategy | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
+|---|---|---|---|---|---|---|
+| search_replace | 3/15 (20.0%) | 3.67 | 5924 | 9.52 | 48.6 | 1.2% |
+| udiff | 0/15 (0.0%) | - | 5877 | 10.78 | 50.1 | 0.0% |
+| whole_file | 8/15 (53.3%) | 4.25 | 4471 | 10.66 | 51.5 | 9.5% |
+
+#### Ablation: Retrieval Mode
+
+| retrieval | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
+|---|---|---|---|---|---|---|
+| tree_sitter | 3/15 (20.0%) | 3.67 | 5924 | 9.52 | 48.6 | 1.2% |
+| grep | 3/15 (20.0%) | 3.67 | 6142 | 8.84 | 51.7 | 1.2% |
+
+#### Ablation: Retry Budget
+
+| max_edit_retries | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
+|---|---|---|---|---|---|---|
+| 1 | 2/15 (13.3%) | 3.50 | 2894 | 5.19 | 51.5 | 1.8% |
+| 3 | 3/15 (20.0%) | 3.67 | 5924 | 9.52 | 48.6 | 1.2% |
+| 6 | 3/15 (20.0%) | 3.33 | 6051 | 8.41 | 51.4 | 1.2% |
+
+#### Ablation: Constrained Decoding
+
+| constrain | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
+|---|---|---|---|---|---|---|
+| on | 3/15 (20.0%) | 3.67 | 5924 | 9.52 | 48.6 | 1.2% |
+| off | 3/15 (20.0%) | 4.00 | 5393 | 8.55 | 53.7 | 92.6% |
+
+#### Pass Rate by Task Category (All 105 Runs)
+
+| category | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
+|---|---|---|---|---|---|---|
+| api_docstring | 1/14 (7.1%) | 2.00 | 5427 | 10.06 | 51.8 | 14.7% |
+| bug_fix | 17/35 (48.6%) | 3.65 | 3681 | 5.82 | 50.0 | 14.6% |
+| helper_extract | 2/14 (14.3%) | 5.00 | 4703 | 7.01 | 51.0 | 23.9% |
+| refactor | 2/21 (9.5%) | 5.50 | 6960 | 9.06 | 51.7 | 14.7% |
+| type_hints | 0/21 (0.0%) | - | 6403 | 14.12 | 51.9 | 14.9% |
+
+#### Failure Taxonomy (83 Failed Runs Across All 105)
+
+| category | count | share |
+|---|---|---|
+| bad_edit_format | 36 | 43.4% |
+| loop | 25 | 30.1% |
+| hallucinated_api | 10 | 12.0% |
+| wrong_logic | 6 | 7.2% |
+| runtime_error | 4 | 4.8% |
+| gave_up_early | 2 | 2.4% |
+
+#### Key Findings
+- **Edit format dominates on 3B models:** `whole_file` jumped `pass@1` from **20.0% → 53.3% (8/15)** while using **25% fewer tokens/task** (`4,471` vs. `5,924`) than `search_replace` because it eliminated failed match retries and hit **zero `loop` failures**. `udiff` scored **0/15** (8 `bad_edit_format` + 7 `loop`), confirming that hunk headers and line numbers are a precision tax a 3B model cannot pay.
+- **Format/loop failures outweigh reasoning failures 10-to-1:** `bad_edit_format` (43.4%) + `loop` (30.1%) accounted for **73.5%** of all failures, whereas pure logic failures (`wrong_logic`) were only **7.2%**.
+- **Constrained decoding vs. tolerant fallback:** Turning grammar constraints off pushed `fallback%` from **1.2% → 92.6%**, yet `actions/parse.py`'s fallback parser recovered enough markdown-fenced/prose responses to match `pass@1` (3/15) at ~10% higher throughput (`53.7` vs. `48.6` tok/s).
+- **Retry budget saturates at 3:** Moving `1 → 3` improved `pass@1` (13.3% → 20.0%), while `3 → 6` added 0% because stuck `search_replace` runs hit `LoopGuard` instead of self-correcting.
+- **Zero context exhaustion:** `ContextManager` held the 3,500-token ceiling with **0 `context_exhausted`** failures across all 105 runs.
+- **Why `type_hints` scored 0/21:** Under `search_replace`, the 3B model repeatedly failed multi-line exact matches; under `whole_file`, `max_tokens=512` occasionally truncated longer rewritten files mid-JSON.
 
 ### On the stretch goal
 

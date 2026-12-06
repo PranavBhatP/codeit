@@ -50,7 +50,7 @@ def search(
     max_matches: int = DEFAULT_MAX_MATCHES,
     max_chars: int = DEFAULT_MAX_SEARCH_CHARS,
 ) -> ToolResult:
-    if not query:
+    if not query or not query.strip():
         return ToolResult(ok=False, output="query must not be empty")
 
     if path:

@@ -1,0 +1,6 @@
+{
+  "id": "api_structured_result",
+  "category": "api_docstring",
+  "instruction": "In search_idx.py define a MatchResult dataclass with fields count: int and lines: list[int], update find_matches() to return MatchResult (and update its docstring), and update render_summary() in consumer.py to use MatchResult.",
+  "verify_argv": ["pytest", "-q"]
+}

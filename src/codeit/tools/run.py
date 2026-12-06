@@ -145,8 +145,7 @@ def run_command(
 
     if len(combined) > max_output_chars:
         combined = (
-            combined[:max_output_chars]
-            + f"\n... [output truncated at {max_output_chars} chars]"
+            combined[:max_output_chars] + f"\n... [output truncated at {max_output_chars} chars]"
         )
 
     header = f"exit_code={proc.returncode}"

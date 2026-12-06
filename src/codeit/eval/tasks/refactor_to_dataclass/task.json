@@ -1,0 +1,6 @@
+{
+  "id": "refactor_to_dataclass",
+  "category": "refactor",
+  "instruction": "Convert make_item() in records.py to return an Item dataclass (with fields name: str, price: float, qty: int) and update total_cost() in summary.py to use Item attributes instead of dict indexing.",
+  "verify_argv": ["pytest", "-q"]
+}

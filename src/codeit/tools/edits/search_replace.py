@@ -10,6 +10,11 @@ from pydantic import BaseModel
 
 from codeit.actions.schema import EditFileSearchReplace, EditStrategyName
 from codeit.harness.trace import ToolResult
+from codeit.tools.edits.validate import (
+    restore_snapshot,
+    snapshot_files,
+    validate_python_syntax,
+)
 from codeit.tools.workspace import PathContainmentError, Workspace
 
 
@@ -28,6 +33,11 @@ class SearchReplaceStrategy:
 
         if not action.old_string:
             return ToolResult(ok=False, output="old_string must not be empty")
+        if action.old_string == action.new_string:
+            return ToolResult(
+                ok=False,
+                output="no-op edit: old_string and new_string are identical",
+            )
 
         try:
             target = workspace.resolve_path(action.path)
@@ -60,10 +70,15 @@ class SearchReplaceStrategy:
             )
 
         updated = original.replace(action.old_string, action.new_string, 1)
+        syntax_err = validate_python_syntax(action.path, updated)
+        if syntax_err is not None:
+            return ToolResult(ok=False, output=f"edit rejected: {syntax_err}")
+
+        snap = snapshot_files([target])
         try:
             target.write_text(updated, encoding="utf-8")
         except OSError as exc:
-            workspace.revert()
+            restore_snapshot(snap, workspace_root=workspace.root)
             return ToolResult(ok=False, output=f"failed to write {action.path}: {exc}")
 
         return ToolResult(ok=True, output=f"applied search_replace edit to {action.path}")

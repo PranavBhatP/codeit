@@ -1,0 +1,6 @@
+{
+  "id": "add_type_hints_flags",
+  "category": "type_hints",
+  "instruction": "Add complete parameter and return type annotations to parse_flags() and get_flag() in flags.py.",
+  "verify_argv": ["pytest", "-q"]
+}

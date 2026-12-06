@@ -1,0 +1,6 @@
+{
+  "id": "fix_mutable_default",
+  "category": "bug_fix",
+  "instruction": "Fix Cart in cart.py so separate Cart instances do not share the same default items list.",
+  "verify_argv": ["pytest", "-q"]
+}

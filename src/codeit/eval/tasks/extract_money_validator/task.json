@@ -1,0 +1,6 @@
+{
+  "id": "extract_money_validator",
+  "category": "helper_extract",
+  "instruction": "Extract the duplicated amount/currency validation from orders.py and refunds.py into a validate_money(amount: float, currency: str) -> None helper in validation.py and call it from both modules.",
+  "verify_argv": ["pytest", "-q"]
+}

@@ -1,0 +1,6 @@
+{
+  "id": "api_add_backoff_param",
+  "category": "api_docstring",
+  "instruction": "Update compute_delay(attempt, base_delay=0.5) in retry.py to accept an optional backoff: float = 1.0 parameter returning base_delay * (backoff ** attempt), and mention backoff in its docstring.",
+  "verify_argv": ["pytest", "-q"]
+}

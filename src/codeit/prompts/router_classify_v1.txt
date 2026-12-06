@@ -1,0 +1,12 @@
+Classify the coding instruction into exactly one profile. Respond with a single JSON object and nothing else.
+
+Profiles:
+- "bug_fix": fixing a bug, error, off-by-one, wrong sort/edge-case behavior
+- "type_hints": adding or fixing Python type annotations / signatures
+- "helper_extract": extracting duplicated code into a shared helper function
+- "refactor": renaming symbols across files, converting dicts to dataclasses, replacing if/elif with dispatch tables
+- "api_docstring": adding parameters/defaults, changing return types/structures, updating docstrings
+- "general": ambiguous or does not clearly fit one profile above
+
+Return JSON:
+{"profile":"<one of the profiles above>","confidence":0.0,"reason":"brief rationale"}

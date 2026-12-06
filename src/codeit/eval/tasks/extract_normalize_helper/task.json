@@ -1,0 +1,6 @@
+{
+  "id": "extract_normalize_helper",
+  "category": "helper_extract",
+  "instruction": "Extract the duplicated strip/collapse-whitespace/lowercase logic in text_ops.py into a top-level normalize_text(text: str) -> str helper and have word_count(), slugify(), and same_phrase() all call it.",
+  "verify_argv": ["pytest", "-q"]
+}

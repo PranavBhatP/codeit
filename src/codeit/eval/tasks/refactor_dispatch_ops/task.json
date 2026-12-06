@@ -1,0 +1,6 @@
+{
+  "id": "refactor_dispatch_ops",
+  "category": "refactor",
+  "instruction": "In calc_pkg/ops.py add mod(a, b) returning a % b, and in calc_pkg/engine.py replace the if/elif chain in evaluate() with a module-level OPS dispatch dict mapping operator names ('add', 'sub', 'mul', 'mod') to functions from calc_pkg.ops.",
+  "verify_argv": ["pytest", "-q"]
+}

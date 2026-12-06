@@ -2,12 +2,33 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from codeit.harness.trace import ToolResult
+from codeit.tools.search import _iter_files
 from codeit.tools.workspace import PathContainmentError, Workspace
 
 # 6GB VRAM budget: cap every observation so one big file read cannot crowd out
 # the rest of the loop's context window.
 DEFAULT_MAX_READ_CHARS = 8_000
+_MAX_MISSING_HINTS = 5
+
+
+def _suggest_similar_files(workspace: Workspace, rel_path: str) -> list[str]:
+    """Return up to `_MAX_MISSING_HINTS` plausible existing repo paths for a missing file."""
+    wanted_name = Path(rel_path).name.lower()
+    wanted_parent = Path(rel_path).parent
+    same_name: list[str] = []
+    same_dir: list[str] = []
+    for candidate in _iter_files(workspace.root):
+        rel = candidate.relative_to(workspace.root)
+        rel_str = rel.as_posix()
+        if wanted_name and candidate.name.lower() == wanted_name:
+            same_name.append(rel_str)
+        elif rel.parent == wanted_parent:
+            same_dir.append(rel_str)
+    combined = same_name + [p for p in same_dir if p not in same_name]
+    return combined[:_MAX_MISSING_HINTS]
 
 
 def read_file(
@@ -24,6 +45,13 @@ def read_file(
         return ToolResult(ok=False, output=str(exc))
 
     if not target.exists():
+        hints = _suggest_similar_files(workspace, path)
+        if hints:
+            hint_list = ", ".join(hints)
+            return ToolResult(
+                ok=False,
+                output=f"file not found: {path} (did you mean: {hint_list}?)",
+            )
         return ToolResult(ok=False, output=f"file not found: {path}")
     if not target.is_file():
         return ToolResult(ok=False, output=f"not a regular file: {path}")

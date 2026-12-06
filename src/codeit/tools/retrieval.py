@@ -145,9 +145,7 @@ def _collect_symbols(
                 )
             )
             if body is not None:
-                _collect_symbols(
-                    body, source, lines, rel_path, out, class_prefix=qualified
-                )
+                _collect_symbols(body, source, lines, rel_path, out, class_prefix=qualified)
 
 
 def extract_python_symbols(file_path: Path, rel_path: str) -> list[SymbolInfo]:

@@ -9,7 +9,7 @@ import httpx
 from codeit.eval import discover_tasks, format_report, run_eval
 from codeit.eval.runner import _init_temp_repo, _run_verify
 from codeit.harness.loop import run_model_loop
-from codeit.harness.trace import End, Step, read_trace
+from codeit.harness.trace import End, EvalOutcome, Step, read_trace
 from codeit.llm import OllamaBackend
 
 
@@ -63,9 +63,19 @@ def _init_repo(path: Path, files: dict[str, str]) -> None:
     )
 
 
-def test_discover_three_tasks_and_all_fail_initially(tmp_path: Path) -> None:
+def test_discover_all_fifteen_tasks_and_all_fail_initially(tmp_path: Path) -> None:
     tasks = discover_tasks()
-    assert [t.id for t in tasks] == ["fix_empty_input", "fix_off_by_one", "fix_parser_bug"]
+    assert len(tasks) == 15
+    ids = {t.id for t in tasks}
+    assert {"fix_empty_input", "fix_off_by_one", "fix_parser_bug"} <= ids
+    categories = {t.category for t in tasks}
+    assert categories == {
+        "bug_fix",
+        "type_hints",
+        "helper_extract",
+        "refactor",
+        "api_docstring",
+    }
     for task in tasks:
         dest = tmp_path / task.id
         dest.mkdir()
@@ -169,7 +179,12 @@ def test_eval_runner_and_trace_backed_report(tmp_path: Path) -> None:
             json.dumps({"action": "done", "summary": "gave up"}),
         ]
     )
-    results = run_eval(backend=backend, trace_dir=tmp_path, enable_verify_loop=False)
+    results = run_eval(
+        backend=backend,
+        trace_dir=tmp_path,
+        task_ids=["fix_empty_input", "fix_off_by_one", "fix_parser_bug"],
+        enable_verify_loop=False,
+    )
     backend.close()
 
     assert len(results) == 3
@@ -177,6 +192,13 @@ def test_eval_runner_and_trace_backed_report(tmp_path: Path) -> None:
     assert by_id["fix_empty_input"].passed is True
     assert by_id["fix_off_by_one"].passed is True
     assert by_id["fix_parser_bug"].passed is False
+
+    # Every eval trace file on disk must end with an EvalOutcome record.
+    for res in results:
+        recs = read_trace(res.trace_path)
+        assert isinstance(recs[-1], EvalOutcome)
+        assert recs[-1].task_id == res.task_id
+        assert recs[-1].passed == res.passed
 
     report = format_report(results)
     assert "Score: 2/3 (66.7%)" in report

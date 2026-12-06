@@ -1,0 +1,6 @@
+{
+  "id": "refactor_rename_multi_file",
+  "category": "refactor",
+  "instruction": "Rename load_cfg() in pkg/config.py to load_config() and update all imports and call sites across pkg/.",
+  "verify_argv": ["pytest", "-q"]
+}
