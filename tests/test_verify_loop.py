@@ -157,6 +157,7 @@ def test_done_gate_rejects_premature_done_until_tests_pass(tmp_path: Path) -> No
     steps = [r for r in records if isinstance(r, Step)]
     assert len(steps) == 3
     assert steps[0].tool_result is not None and not steps[0].tool_result.ok
+    assert "have not edited any files yet" in steps[0].tool_result.output
     assert steps[0].verify_result is not None and not steps[0].verify_result.ok
     # Blanket default verifies on done (step 2), not eagerly on edit (step 1).
     assert steps[1].verify_result is None
@@ -392,3 +393,92 @@ def test_deferred_verification_auto_verifies_on_max_steps_exhaustion(tmp_path: P
     # Edits must NOT have been reverted!
     assert "VALUE = 2" in (repo / "a.py").read_text()
     assert "return VALUE * 2" in (repo / "b.py").read_text()
+
+
+def test_whole_file_rejects_partial_read_and_softens_no_verify_hint(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    traces = tmp_path / "traces"
+    _init_buggy_repo(repo)
+    seen_messages: list = []
+
+    backend = _scripted_backend(
+        [
+            # Partial read starting at line 2 -> misses line 1 (`def add(...)`).
+            json.dumps({"action": "read_file", "path": "calc.py", "start_line": 2}),
+            # Attempting whole_file after only a partial read must be rejected!
+            json.dumps(
+                {
+                    "action": "edit_file",
+                    "path": "calc.py",
+                    "content": "def add(a: int, b: int) -> int:\n    return a + b\n",
+                }
+            ),
+            # Reading line 1..1 completes full coverage (1..2) -> edit now allowed!
+            json.dumps({"action": "read_file", "path": "calc.py", "start_line": 1, "end_line": 1}),
+            json.dumps(
+                {
+                    "action": "edit_file",
+                    "path": "calc.py",
+                    "content": "def add(a: int, b: int) -> int:\n    return a + b\n",
+                }
+            ),
+            json.dumps({"action": "done", "summary": "fixed"}),
+        ],
+        capture_messages=seen_messages,
+    )
+    trace_path = run_model_loop(
+        "Fix add() in calc.py",
+        traces,
+        backend,
+        repo_dir=repo,
+        edit_strategy="whole_file",
+        verify_argv=None,
+    )
+    backend.close()
+
+    records = read_trace(trace_path)
+    steps = [r for r in records if isinstance(r, Step)]
+    assert steps[1].tool_result is not None and not steps[1].tool_result.ok
+    assert "partially read" in steps[1].tool_result.output
+    assert steps[3].tool_result is not None and steps[3].tool_result.ok
+    assert isinstance(records[-1], End) and records[-1].status == "ok"
+
+    # Observation after edit with verify_argv=None invites self-verification via run_command.
+    last_obs = seen_messages[-1][-1]["content"]
+    assert "run_command" in last_obs
+    assert "emit done now" not in last_obs
+
+
+def test_verify_enhances_pytest_for_full_assertion_diffs(tmp_path: Path) -> None:
+    from codeit.harness.verify import _enhance_verify_argv, run_verification
+    from codeit.tools import Workspace
+
+    assert _enhance_verify_argv(["pytest", "-q"]) == ["pytest", "-vv", "--tb=short", "--no-header"]
+    assert _enhance_verify_argv(["python", "-m", "pytest", "-q"]) == [
+        "python",
+        "-m",
+        "pytest",
+        "-vv",
+        "--tb=short",
+        "--no-header",
+    ]
+    # Explicit verbosity flags and non-pytest commands remain untouched.
+    assert _enhance_verify_argv(["pytest", "-v"]) == ["pytest", "-v"]
+    assert _enhance_verify_argv(["python", "-c", "assert True"]) == [
+        "python",
+        "-c",
+        "assert True",
+    ]
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "test_types.py").write_text(
+        "from typing import List\n\n"
+        "def test_diff():\n"
+        '    assert {"argv": List[str], "return": dict[str, str]} == '
+        '{"argv": list[str], "return": dict[str, str]}\n'
+    )
+    res = run_verification(Workspace(repo), ["pytest", "-q"])
+    assert not res.ok
+    assert "typing.List[str]" in res.output
+    assert "list[str]" in res.output

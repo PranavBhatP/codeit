@@ -202,6 +202,24 @@ def test_whole_file_symbol_preservation_guard(tmp_path: Path) -> None:
     assert "parse_log" in bad.output
     assert (tmp_path / "parser.py").read_text(encoding="utf-8") == original
 
+    # Rewriting def functions as lambda assignments produces a targeted def/lambda diagnostic.
+    lam = strat.apply(
+        ws,
+        EditFileWholeFile(
+            action="edit_file",
+            path="parser.py",
+            content=(
+                "class LogEntry:\n    pass\n\n"
+                "parse_line = lambda s: s.strip()\n"
+                "parse_log = lambda t: [parse_line(t)]\n"
+            ),
+        ),
+    )
+    assert not lam.ok
+    assert "assignment/lambda" in lam.output
+    assert "parse_line" in lam.output
+    assert (tmp_path / "parser.py").read_text(encoding="utf-8") == original
+
     # Complete rewrite keeping all existing symbols -> allowed!
     good = strat.apply(
         ws,
@@ -225,3 +243,105 @@ def test_whole_file_symbol_preservation_guard(tmp_path: Path) -> None:
         ),
     )
     assert removed.ok
+
+
+def test_search_replace_whitespace_tolerant_matching_and_indent_preservation(
+    tmp_path: Path,
+) -> None:
+    original = (
+        "def parse_line(parts):\n"
+        "    if parts:\n"
+        "        status=int(parts[3]),\n"
+        "        latency_ms=int(parts[4]),\n"
+        "        return status, latency_ms\n"
+    )
+    ws = _make_repo(tmp_path, {"parser.py": original})
+    strat = get_edit_strategy("search_replace")
+
+    # Spacing drift (`latency_ms = int(...)` vs `latency_ms=int(...)`) matches uniquely
+    # and preserves leading 8-space indent + trailing comma.
+    res = dispatch_action(
+        ws,
+        EditFileSearchReplace(
+            action="edit_file",
+            path="parser.py",
+            old_string="latency_ms = int(parts[4])",
+            new_string="latency_ms=int(parts[4].removesuffix('ms'))",
+        ),
+        edit_strategy=strat,
+    )
+    assert res.ok
+    assert "whitespace-tolerant" in res.output
+    updated = (tmp_path / "parser.py").read_text(encoding="utf-8")
+    assert "        latency_ms=int(parts[4].removesuffix('ms')),\n" in updated
+
+    # Multi-line indentation drift (2-space vs 4-space) preserves the file's 4-space indent.
+    ws2 = _make_repo(
+        tmp_path / "ind",
+        {"mod.py": "def f(x):\n    if x:\n        return x - 1\n"},
+    )
+    res2 = dispatch_action(
+        ws2,
+        EditFileSearchReplace(
+            action="edit_file",
+            path="mod.py",
+            old_string="  if x:\n      return x-1",
+            new_string="  if x:\n      return x + 1",
+        ),
+        edit_strategy=strat,
+    )
+    assert res2.ok
+    assert (tmp_path / "ind/mod.py").read_text(encoding="utf-8") == (
+        "def f(x):\n    if x:\n        return x + 1\n"
+    )
+
+
+def test_search_replace_ws_word_boundary_ambiguity_and_closest_line_hints(
+    tmp_path: Path,
+) -> None:
+    ws = _make_repo(
+        tmp_path,
+        {
+            "mod.py": (
+                "def foo():\n    returna = 1\n    x=1\n    x=1\n    latency_ms=int(parts[4]),\n"
+            )
+        },
+    )
+    strat = get_edit_strategy("search_replace")
+
+    # Word boundary safety: `return a` must NEVER match `returna`.
+    no_merge = dispatch_action(
+        ws,
+        EditFileSearchReplace(
+            action="edit_file", path="mod.py", old_string="return a", new_string="return b"
+        ),
+        edit_strategy=strat,
+    )
+    assert not no_merge.ok
+
+    # Ambiguous whitespace-tolerant match (>1 hits) must be rejected cleanly.
+    ambig = dispatch_action(
+        ws,
+        EditFileSearchReplace(
+            action="edit_file", path="mod.py", old_string="x = 1", new_string="x = 2"
+        ),
+        edit_strategy=strat,
+    )
+    assert not ambig.ok
+    assert "matched 2 times" in ambig.output
+
+    # Genuine miss returns closest lines in the file so the model can self-correct.
+    miss = dispatch_action(
+        ws,
+        EditFileSearchReplace(
+            action="edit_file",
+            path="mod.py",
+            old_string="latency_ms = float(parts[4])",
+            new_string="latency_ms = int(parts[4])",
+        ),
+        edit_strategy=strat,
+    )
+    assert not miss.ok
+    assert "Closest lines in file:" in miss.output
+    assert "latency_ms=int(parts[4])," in miss.output
+    assert ws.is_clean()

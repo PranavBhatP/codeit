@@ -16,11 +16,12 @@ Allowed actions (discriminated by the "action" field):
 4. run_command — run a program as an argv list (never a shell string)
    {"action":"run_command","argv":["pytest","-q"], "thought":"..."}
 
-5. done — submit your changes for verification and finish once verification passes
+5. done — submit your edits for verification and finish (only call done after edit_file)
    {"action":"done","summary":"what changed", "thought":"..."}
 
 Helper-extraction workflow:
 - Read every file involved in the extraction before editing.
 - Define the new helper with the exact requested name, signature, and behavior.
+- Keep all existing public functions as def statements calling the new helper (do not rewrite them as lambda), and do not modify test_*.py files unless explicitly asked.
 - Update EVERY caller to import (if in another module) and call the new helper, removing duplicated logic.
 - Once all callers are updated, emit done to run verification; if verification fails, read the error, revise, and emit done again.

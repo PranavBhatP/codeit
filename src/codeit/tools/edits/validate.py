@@ -48,6 +48,22 @@ def _top_level_symbols(source: str, filename: str) -> set[str] | None:
     }
 
 
+def _top_level_assigned_names(source: str, filename: str) -> set[str]:
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        return set()
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
 def validate_python_symbol_preservation(
     rel_path: str,
     existing: str,
@@ -68,6 +84,24 @@ def validate_python_symbol_preservation(
     dropped = sorted(old_syms - new_syms)
     if not dropped:
         return None
+
+    # Distinguish rewriting `def foo` into `foo = lambda ...` from dropping `foo` completely
+    # so the error tells the model the exact fix instead of a confusing "dropped symbol" error.
+    assigned = _top_level_assigned_names(content, rel_path)
+    reassigned = [name for name in dropped if name in assigned]
+    missing = [name for name in dropped if name not in assigned]
+    if reassigned and not missing:
+        return (
+            f"whole_file rewrite replaced top-level def/class {reassigned} with "
+            f"assignment/lambda in {rel_path}; keep them as proper def/class definitions "
+            "(file was not modified)"
+        )
+    if reassigned and missing:
+        return (
+            f"whole_file rewrite dropped top-level symbol(s) {missing} and replaced "
+            f"{reassigned} with assignment/lambda in {rel_path}; emit the complete file "
+            "keeping all existing def/class definitions intact (file was not modified)"
+        )
     return (
         f"whole_file rewrite dropped existing top-level symbol(s) {dropped} from {rel_path}; "
         "emit the complete file including all untouched classes, functions, and imports "

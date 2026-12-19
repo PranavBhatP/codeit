@@ -320,3 +320,56 @@ def test_router_sweep_compares_direct_vs_routed_and_supports_resume(tmp_path: Pa
     assert "### Ablation: Router Mode" in report
     assert "| direct | 0/1 (0.0%)" in report
     assert "| routed | 1/1 (100.0%)" in report
+
+
+def test_refactor_route_applies_min_steps_floor(tmp_path: Path) -> None:
+    # Refactor preset sets a 10-step floor without overriding explicit custom max_steps.
+    ref_route = resolve_route("Rename load_cfg across all files", mode="routed")
+    assert ref_route.decision.profile == "refactor"
+    assert ref_route.min_steps == 10
+
+    repo = tmp_path / "ref_repo"
+    traces = tmp_path / "ref_traces"
+    _make_repo(repo, {"mod.py": "def load_cfg():\n    return {}\n"})
+
+    def done_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "1",
+                "model": "mock",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps({"action": "done", "summary": "ok"}),
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            },
+        )
+
+    b_default = OllamaBackend(
+        model="mock", client=httpx.Client(transport=httpx.MockTransport(done_handler))
+    )
+    try:
+        t_def = run_model_loop(
+            "Rename load_cfg across all files", traces, b_default, repo_dir=repo, mode="routed"
+        )
+        t_pin = run_model_loop(
+            "Rename load_cfg across all files",
+            traces,
+            b_default,
+            repo_dir=repo,
+            mode="routed",
+            budget=BudgetConfig(max_steps=4),
+        )
+    finally:
+        b_default.close()
+
+    hdr_def = read_trace(t_def)[0]
+    hdr_pin = read_trace(t_pin)[0]
+    assert isinstance(hdr_def, Header) and hdr_def.config["max_steps"] == 10
+    assert isinstance(hdr_pin, Header) and hdr_pin.config["max_steps"] == 4

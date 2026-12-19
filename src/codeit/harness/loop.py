@@ -51,12 +51,17 @@ from codeit.harness.verify import run_verification
 from codeit.llm import Backend
 from codeit.prompts import load_prompt
 from codeit.tools import (
+    DEFAULT_REPO_MAP_CTX_RATIO,
+    DEFAULT_REPO_MAP_MAX_CHARS,
     DEFAULT_RETRIEVAL_MODE,
     PathContainmentError,
     RetrievalMode,
     Workspace,
+    diff_repo_snapshots,
     dispatch_action,
     get_edit_strategy,
+    render_repo_map,
+    snapshot_repo,
 )
 from codeit.tools.edits.whole_file import WholeFileStrategy
 from codeit.ui.events import (
@@ -90,6 +95,67 @@ _FAKE_STEPS = [
     ({"action": "edit_file", "path": "example.py"}, "edit applied"),
     ({"action": "done"}, "finished"),
 ]
+
+
+def _record_read_range(
+    read_ranges: dict[Path, list[tuple[int, int]]],
+    target: Path,
+    start_line: int | None,
+    end_line: int | None,
+    tool_output: str,
+) -> None:
+    """Record the 1-indexed line range actually returned by a successful `read_file`."""
+    try:
+        total = len(target.read_text(encoding="utf-8").splitlines())
+    except (UnicodeDecodeError, OSError):
+        return
+    if total == 0:
+        read_ranges.setdefault(target, []).append((1, 0))
+        return
+    start = 1 if start_line is None else start_line
+    if "[truncated at " in tool_output:
+        # Find the last line number actually shown before the truncation marker.
+        actual_end = start - 1
+        for line in tool_output.splitlines():
+            if line.startswith("... [truncated at "):
+                break
+            prefix, sep, _ = line.partition(":")
+            if sep and prefix.isdigit():
+                actual_end = int(prefix)
+        if actual_end < start:
+            return
+    else:
+        actual_end = total if end_line is None else min(end_line, total)
+    read_ranges.setdefault(target, []).append((start, actual_end))
+
+
+def _has_full_read(target: Path, read_ranges: dict[Path, list[tuple[int, int]]]) -> bool:
+    """True when recorded `read_file` ranges cover every line of `target` (1..total)."""
+    ranges = read_ranges.get(target)
+    if not ranges:
+        return False
+    try:
+        total = len(target.read_text(encoding="utf-8").splitlines())
+    except (UnicodeDecodeError, OSError):
+        return True
+    if total == 0:
+        return True
+    covered_end = 0
+    for s, e in sorted(ranges):
+        if s > covered_end + 1:
+            return False
+        covered_end = max(covered_end, e)
+        if covered_end >= total:
+            return True
+    return covered_end >= total
+
+
+def _mark_fully_read(read_ranges: dict[Path, list[tuple[int, int]]], target: Path) -> None:
+    try:
+        total = len(target.read_text(encoding="utf-8").splitlines())
+    except (UnicodeDecodeError, OSError):
+        total = 0
+    read_ranges[target] = [(1, total)]
 
 
 def _action_summary(action: Action | None) -> str:
@@ -246,6 +312,16 @@ def run_model_loop(
     active_prompt = resolved.prompt_version
     active_max_tokens = resolved.max_tokens
 
+    # Multi-file profiles (e.g. `refactor`) need slightly more turns than the 8-step
+    # single-file default; only apply the floor when the caller did not pin a custom max_steps.
+    if (
+        workspace is not None
+        and resolved.min_steps is not None
+        and budget_cfg.max_steps == DEFAULT_MAX_STEPS
+        and resolved.min_steps > budget_cfg.max_steps
+    ):
+        budget_cfg = budget_cfg.model_copy(update={"max_steps": resolved.min_steps})
+
     if active_strategy == "whole_file":
         allow_removal = resolved.decision.profile == "refactor" or bool(
             _ALLOW_SYMBOL_REMOVAL_RE.search(instruction or "")
@@ -283,9 +359,23 @@ def run_model_loop(
     if verify_argv:
         config["verify_argv"] = verify_argv
         config["verify_mode"] = verify_on
+    repo_snapshot = snapshot_repo(workspace) if workspace is not None else None
+    repo_map_max_chars = min(
+        DEFAULT_REPO_MAP_MAX_CHARS,
+        max(300, int(budget_cfg.max_context_tokens * DEFAULT_REPO_MAP_CTX_RATIO * 3.5)),
+    )
+    repo_map_text = (
+        render_repo_map(repo_snapshot, max_chars=repo_map_max_chars, instruction=instruction)
+        if repo_snapshot is not None
+        else None
+    )
+
     if workspace is not None:
         config["repo_dir"] = str(workspace.root)
         config["head_sha"] = workspace.head_sha()
+        if repo_snapshot is not None and repo_map_text is not None:
+            config["repo_map_files"] = len(repo_snapshot.files)
+            config["repo_map_chars"] = len(repo_map_text)
     if config_extra:
         config.update(config_extra)
 
@@ -439,6 +529,16 @@ def run_model_loop(
         ctx = ContextManager(
             system,
             instruction,
+            repo_map=repo_map_text,
+            repo_map_provider=(
+                lambda: (
+                    render_repo_map(
+                        repo_snapshot, max_chars=repo_map_max_chars, instruction=instruction
+                    )
+                    if repo_snapshot is not None
+                    else None
+                )
+            ),
             max_context_tokens=budget_cfg.max_context_tokens,
         )
         guard = LoopGuard(
@@ -449,7 +549,8 @@ def run_model_loop(
         )
         last_verify_passed = False
         has_unverified_edits = False
-        read_files: set[Path] = set()
+        edits_applied = 0
+        read_ranges: dict[Path, list[tuple[int, int]]] = {}
         succeeded = False
         max_read_tokens = 0
         final_status = "error"
@@ -653,8 +754,9 @@ def run_model_loop(
                     )
                     continue
 
-                # Guard against blind whole_file overwrites of existing files that haven't been
-                # read in this session. New-file creation (target does not exist) is allowed.
+                # Guard against blind or partial-read whole_file overwrites of existing files:
+                # overwriting after reading only e.g. lines 18..53 can silently drop imports or
+                # top-of-file code. New-file creation (target does not exist) is always allowed.
                 unread_whole_file_err: ToolResult | None = None
                 if isinstance(action, EditFileWholeFile):
                     try:
@@ -665,15 +767,20 @@ def run_model_loop(
                         target_path is not None
                         and target_path.exists()
                         and target_path.is_file()
-                        and target_path not in read_files
+                        and not _has_full_read(target_path, read_ranges)
                     ):
-                        unread_whole_file_err = ToolResult(
-                            ok=False,
-                            output=(
+                        if target_path in read_ranges:
+                            msg = (
+                                f"edit rejected: you only partially read '{action.path}'; "
+                                "call read_file from line 1 to end before overwriting the whole "
+                                "file (file was not modified)"
+                            )
+                        else:
+                            msg = (
                                 f"edit rejected: read '{action.path}' with read_file before "
                                 "overwriting an existing file (file was not modified)"
-                            ),
-                        )
+                            )
+                        unread_whole_file_err = ToolResult(ok=False, output=msg)
 
                 if unread_whole_file_err is not None:
                     tool_result = unread_whole_file_err
@@ -686,7 +793,13 @@ def run_model_loop(
                     )
                 if isinstance(action, ReadFile) and tool_result.ok:
                     try:
-                        read_files.add(workspace.resolve_path(action.path))
+                        _record_read_range(
+                            read_ranges,
+                            workspace.resolve_path(action.path),
+                            action.start_line,
+                            action.end_line,
+                            tool_result.output,
+                        )
                     except PathContainmentError:
                         pass
                     max_read_tokens = max(
@@ -700,7 +813,7 @@ def run_model_loop(
                 if is_edit and tool_result.ok:
                     if isinstance(action, (EditFileSearchReplace, EditFileWholeFile)):
                         try:
-                            read_files.add(workspace.resolve_path(action.path))
+                            _mark_fully_read(read_ranges, workspace.resolve_path(action.path))
                         except PathContainmentError:
                             pass
                     if sink is not None:
@@ -717,6 +830,7 @@ def run_model_loop(
                 # deferred (`done`) waits until the model emits `done` so multi-file tasks
                 # don't burn retries or derail on expected intermediate failures.
                 if is_edit and tool_result.ok:
+                    edits_applied += 1
                     last_verify_passed = False
                     if verify_argv:
                         if verify_on == "edit":
@@ -835,13 +949,18 @@ def run_model_loop(
                         return trace.path
 
                     tracker.record_failed_verify()
-                    tool_result = ToolResult(
-                        ok=False,
-                        output=(
+                    if edits_applied == 0:
+                        done_err = (
+                            "Cannot finish yet: you have not edited any files yet, and "
+                            "verification failed. Use edit_file to fix the code before "
+                            "emitting done."
+                        )
+                    else:
+                        done_err = (
                             "Cannot finish yet: verification failed. "
                             "Inspect the error, revise your edit, and retry."
-                        ),
-                    )
+                        )
+                    tool_result = ToolResult(ok=False, output=done_err)
 
                 verdict = guard.record_action(action, tool_ok=tool_result.ok)
                 trace.log_step(
@@ -896,7 +1015,15 @@ def run_model_loop(
                     trace.finish("loop_detected", verdict.reason, failure_category=cat)
                     return trace.path
 
+                repo_delta: str | None = None
+                if (is_edit or isinstance(action, RunCommand)) and repo_snapshot is not None:
+                    new_snapshot = snapshot_repo(workspace)
+                    repo_delta = diff_repo_snapshots(repo_snapshot, new_snapshot)
+                    repo_snapshot = new_snapshot
+
                 obs_parts = [f"Tool result (ok={tool_result.ok}):\n{tool_result.output}"]
+                if repo_delta is not None:
+                    obs_parts.append(repo_delta)
                 if verify_result is not None:
                     v_label = "PASSED" if verify_result.ok else "FAILED"
                     obs_parts.append(f"Verification ({v_label}):\n{verify_result.output}")
@@ -907,9 +1034,10 @@ def run_model_loop(
                     )
                 elif is_edit and tool_result.ok and not verify_argv:
                     obs_parts.append(
-                        "No automated verification command is configured. Your edit passed "
-                        "syntax validation — emit done now if the task is complete "
-                        "(do not run pytest unless test files exist)."
+                        "No automated --verify command is configured. Your edit passed syntax "
+                        "validation. If you still need to edit other files or verify the behavior "
+                        "with run_command (e.g. running the script directly; only run pytest if "
+                        "test files exist), do so now; otherwise emit done."
                     )
                 if verdict.decision == "nudge" and verdict.reason:
                     obs_parts.append(f"[Loop guard: {verdict.reason}]")

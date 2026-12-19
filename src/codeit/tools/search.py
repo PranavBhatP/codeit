@@ -89,6 +89,17 @@ def search(
             break
 
     if not hits:
+        # Fallback: match relative filenames when content search finds nothing (e.g. searching
+        # for a script name like `expenses.py` or `csv`).
+        file_hits: list[str] = []
+        for file_path in _iter_files(search_root):
+            rel = file_path.relative_to(workspace.root).as_posix()
+            if pattern.search(rel) or query.lower() in rel.lower():
+                file_hits.append(f"[file] {rel}")
+                if len(file_hits) >= max_matches:
+                    break
+        if file_hits:
+            return ToolResult(ok=True, output="\n".join(file_hits))
         return ToolResult(ok=True, output="No matches found.")
 
     output = "\n".join(hits)

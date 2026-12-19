@@ -9,6 +9,7 @@ or non-Python files).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -176,6 +177,54 @@ def _score_symbol(sym: SymbolInfo, query_lower: str) -> int:
     return 0
 
 
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DEF_HEADER_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+")
+DEFAULT_MAX_REFERENCES = 15
+
+
+def _find_symbol_references(
+    workspace: Workspace,
+    search_root: Path,
+    cleaned_query: str,
+    def_spans: list[tuple[str, int, int]],
+    *,
+    max_refs: int = DEFAULT_MAX_REFERENCES,
+) -> tuple[list[str], bool]:
+    """Find non-definition references (imports, call sites) for a matched symbol."""
+    if not cleaned_query:
+        return [], False
+    # Use word-boundary matching for identifier queries so `load_cfg` doesn't match `reload_cfg_v2`.
+    pattern = (
+        re.compile(rf"\b{re.escape(cleaned_query)}\b")
+        if _IDENT_RE.match(cleaned_query)
+        else re.compile(re.escape(cleaned_query), re.I)
+    )
+    spans_by_file: dict[str, list[tuple[int, int]]] = {}
+    for rel_p, s_ln, e_ln in def_spans:
+        spans_by_file.setdefault(rel_p, []).append((s_ln, e_ln))
+
+    refs: list[str] = []
+    truncated = False
+    for file_path in _iter_files(search_root):
+        try:
+            content = file_path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        rel = file_path.relative_to(workspace.root).as_posix()
+        file_spans = spans_by_file.get(rel, ())
+        for lineno, line in enumerate(content.splitlines(), start=1):
+            if _DEF_HEADER_RE.match(line) and any(s <= lineno <= e for s, e in file_spans):
+                continue
+            if pattern.search(line):
+                refs.append(f"{rel}:{lineno}: {line.rstrip()}")
+                if len(refs) >= max_refs:
+                    truncated = True
+                    break
+        if truncated:
+            break
+    return refs, truncated
+
+
 def search_symbols(
     workspace: Workspace,
     query: str,
@@ -184,7 +233,7 @@ def search_symbols(
     max_matches: int = DEFAULT_MAX_MATCHES,
     max_chars: int = DEFAULT_MAX_SEARCH_CHARS,
 ) -> ToolResult:
-    """Search Python symbol definitions with tree-sitter; fall back to grep if none match."""
+    """Search Python symbol definitions + references with tree-sitter; fall back to grep."""
     if not query or not query.strip():
         return ToolResult(ok=False, output="query must not be empty")
 
@@ -226,8 +275,26 @@ def search_symbols(
 
     scored.sort(key=lambda item: (-item[0], item[1].rel_path, item[1].start_line))
     truncated = len(scored) > max_matches
-    selected = [sym.format() for _, sym in scored[:max_matches]]
+    chosen = [sym for _, sym in scored[:max_matches]]
+    selected = [sym.format() for sym in chosen]
     output = "\n".join(selected)
+
+    # Append compact non-definition references (imports & call sites) so multi-file
+    # refactors find both definitions and callers in a single search turn.
+    def_spans = [(sym.rel_path, sym.start_line, sym.end_line) for sym in chosen]
+    # Preserve original case for identifier reference matching when available.
+    raw_cleaned = query.strip()
+    for prefix in ("def ", "class "):
+        if raw_cleaned.lower().startswith(prefix):
+            raw_cleaned = raw_cleaned[len(prefix) :].strip()
+    raw_cleaned = raw_cleaned.rstrip("():")
+    refs, refs_truncated = _find_symbol_references(workspace, search_root, raw_cleaned, def_spans)
+    if refs:
+        ref_block = "\n[References]\n" + "\n".join(refs)
+        if refs_truncated:
+            ref_block += f"\n... [capped at {DEFAULT_MAX_REFERENCES} references]"
+        output += ref_block
+
     if len(output) > max_chars:
         output = output[:max_chars] + f"\n... [truncated at {max_chars} chars]"
     elif truncated:

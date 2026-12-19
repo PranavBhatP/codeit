@@ -187,18 +187,20 @@ files on disk.
 
 ```text
 CLI (codeit edit / codeit eval --sweep)
-  └─► harness/loop.py (bounded multi-turn loop + run-level git rollback)
-        ├─► harness/budget.py   (steps, retries, total tokens, wall time, context cap)
-        ├─► harness/context.py  (server-calibrated token est., head/tail truncation, eviction)
+  └─► harness/loop.py (bounded multi-turn loop + full-read guard + run-level git rollback)
+        ├─► harness/budget.py   (steps, retries, derived total tokens, wall time, probed ctx cap)
+        ├─► harness/router.py   (task-specific routing, context-aware strategy, refactor step floor)
+        ├─► harness/context.py  (server-calibrated token est., pinned repo map, watermarked compaction)
         ├─► harness/guards.py   (thought-free fingerprinting, identical/oscillation/thrash halts)
-        ├─► llm/{ollama,vllm}.py (OpenAI-compatible HTTP + JSON Schema constrained decoding)
+        ├─► llm/{ollama,vllm}.py (OpenAI-compatible SSE streaming + JSON Schema constrained decoding)
         ├─► actions/{schema,parse}.py (Pydantic discriminated union + tolerant fallback parser)
         ├─► tools/dispatch.py
+        │     ├─► repo_map.py    (compact Turn-0 [Repo] snapshot + append-only [Repo delta] diffs)
         │     ├─► read.py        (1-indexed windowing, 8KB cap, missing-file path hints)
-        │     ├─► retrieval.py   (tree-sitter symbol search + grep fallback) / search.py
-        │     ├─► edits/         (search_replace | udiff | whole_file + ast.parse + per-file rollback)
+        │     ├─► retrieval.py   (hybrid tree-sitter definitions + [References] + filename grep fallback)
+        │     ├─► edits/         (resilient search_replace | udiff | guarded whole_file + ast.parse)
         │     └─► run.py         (accident containment: no shell, argv, cwd pin, scrubbed env, deny-list)
-        ├─► harness/verify.py   (auto post-edit verification + done gating)
+        ├─► harness/verify.py   (done-gated verification, full pytest -vv diffs, max_steps safety net)
         └─► harness/trace.py    (JSONL: Header, Step*, End, optional EvalOutcome)
               └─► eval/{runner,sweep,taxonomy,report}.py (reproducible tables strictly from traces)
 ```
@@ -210,7 +212,7 @@ CLI (codeit edit / codeit eval --sweep)
 | Dimension | Aider / OpenHands | `codeit` | Why `codeit` diverges |
 |---|---|---|---|
 | **Edit formats** | **Aider** selects a model-specific edit format per frontier model (search/replace, udiff, whole-file). | Exposes `search_replace`, `udiff`, and `whole_file` behind one `EditStrategy` protocol and parameterizes the JSON Schema per strategy. | For quantized 3B–7B models, edit-format reliability is an *empirical question*, not a settled assumption — keeping all three intact makes edit format a clean Phase 5 ablation axis. |
-| **Codebase retrieval** | **Aider** builds an in-memory `tree-sitter` symbol + reference graph, runs PageRank seeded by chat context, and injects a token-capped repo map into the prompt every turn. | On-demand `tree-sitter` symbol search (`retrieval.py`, falling back to `search.py` grep), with **no** upfront repo map in the initial prompt. | On a 3,500-token `max_context_tokens` ceiling (6GB VRAM), a persistent 500–1,000 token repo map consumes 15–30% of the entire window on every turn. Keeping the initial prompt minimal (~300 tokens) and pulling symbols on demand trades 1 exploration turn for KV-cache headroom. *(An in-memory symbol index in host RAM eliminates disk re-parsing, while still letting the model fetch only the slice it needs.)* |
+| **Codebase retrieval** | **Aider** builds an in-memory `tree-sitter` symbol + reference graph, runs PageRank seeded by chat context, and injects a token-capped repo map into the prompt every turn. | Compact 3-tier `[Repo]` snapshot pinned at Turn 0 (`repo_map.py`, capped at `min(600, 15% ctx)` tokens) + 1-line append-only `[Repo delta]` after mutating steps + hybrid `tree-sitter` definitions & `[References]` search (`retrieval.py`). | Re-rendering a repo map at the front of the prompt every turn busts KV-cache prefix hits on 6GB VRAM. Pinning the initial compact snapshot at Turn 0, appending structural deltas at the tail (0 tokens on non-mutating turns), and refreshing the Turn-0 snapshot only on compaction epochs keeps discovery at 0 turns while sustaining **>85% KV-cache hit rates**. |
 | **Execution safety** | **OpenHands** isolates tool execution inside Docker containers. | Honest **accident containment** (`shell=False`, `argv` lists, pinned `cwd`, scrubbed env, 30s timeout, command deny-list) + clean-tree git rollback. | Docker isolation adds container startup latency and operational overhead disproportionate to running local `pytest` on trusted benchmark repos. The threat model is explicitly documented as stopping a confused 3B–7B model from accidental damage, *not* defending against adversarial code. |
 | **Observability & eval** | **OpenHands** maintains a typed event stream across runtime and agent processes. | Flat newline-delimited JSON (`traces/*.jsonl`) flushed per step, with an `EvalOutcome` record appended on eval runs. | One self-contained file per run makes debugging (`jq`), crash recovery (truncated last line tolerated), deterministic failure-taxonomy classification (`eval/taxonomy.py`), and offline table regeneration (`--report-from`) trivial with zero database or external manifest. |
 | **Action grammar** | Free-form tool calls or markdown code blocks parsed post-hoc. | One Pydantic-discriminated JSON action per turn, enforced via vLLM `guided_json` / Ollama `format`, with a measured fallback parser. | Small models degrade sharply on multi-action batches and malformed JSON; constraining decoding eliminates most format errors while logging `parse_path` lets the ablation measure the exact gain. |
@@ -319,6 +321,50 @@ Generated directly from `traces/sweep-ablation/` (105 runs, ~16 min wall time) v
 - **Zero context exhaustion:** `ContextManager` held the 3,500-token ceiling with **0 `context_exhausted`** failures across all 105 runs.
 - **Why `type_hints` scored 0/21:** Under `search_replace`, the 3B model repeatedly failed multi-line exact matches; under `whole_file`, `max_tokens=512` occasionally truncated longer rewritten files mid-JSON.
 
+### Router & Hardening Sweep Results (`ollama / qwen2.5-coder:7b`, RTX 3050 6GB)
+
+Generated directly from `traces/sweep-router-20261219-171035/` (30 runs = 15 `direct` + 15 `routed`) via `codeit eval --report-from traces/sweep-router-20261219-171035`, measuring the full post-Phase 8 harness (task routing, compact `[Repo]` map + live deltas, full-read & symbol-preservation `whole_file` guards, `done`-gated verification with full `pytest -vv` diffs, hybrid definitions+references `search`, and derived `max_total_tokens`):
+
+#### Ablation: Router Mode
+
+| mode | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
+|---|---|---|---|---|---|---|
+| direct | 4/15 (26.7%) | 5.50 | 7234 | 14.97 | 23.7 | 0.0% |
+| routed | 11/15 (73.3%) | 5.73 | 7762 | 18.72 | 23.1 | 0.0% |
+
+#### Pass Rate by Task Category (All 30 Runs)
+
+| category | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
+|---|---|---|---|---|---|---|
+| api_docstring | 2/4 (50.0%) | 6.50 | 7269 | 20.31 | 23.6 | 0.0% |
+| bug_fix | 7/10 (70.0%) | 5.00 | 5581 | 11.55 | 23.5 | 0.0% |
+| helper_extract | 2/4 (50.0%) | 7.00 | 8693 | 18.46 | 23.2 | 0.0% |
+| refactor | 1/6 (16.7%) | 11.00 | 10735 | 20.12 | 23.6 | 0.0% |
+| type_hints | 3/6 (50.0%) | 4.00 | 6811 | 19.00 | 23.0 | 0.0% |
+
+#### Failure Taxonomy (15 Failed Runs Across All 30)
+
+| category | count | share |
+|---|---|---|
+| bad_edit_format | 5 | 33.3% |
+| loop | 5 | 33.3% |
+| wrong_logic | 3 | 20.0% |
+| hallucinated_api | 2 | 13.3% |
+
+#### Inference Telemetry
+
+| backend / model | mean_ttft_s | decode_tok/s | cached_tok% | prefix_invalidations |
+|---|---|---|---|---|
+| ollama / qwen2.5-coder:7b | 0.208 | 25.3 | 85.8% | 0 |
+
+#### Key Findings
+- **Task routing + harness hardening reached 73.3% pass@1 (11/15) on a local 7B model:** `routed` beat `direct` by **+46.6 pp** (`73.3%` vs. `26.7%`), solving **100%** of `api_docstring` (2/2) and `helper_extract` (2/2), **80%** of `bug_fix` (4/5), **67%** of `type_hints` (2/3), and multi-file `refactor_rename_multi_file` — all with **0.0% fallback** parses.
+- **Targeted bottleneck fixes moved `routed` from 53.3% → 73.3% (+20 pp) in one pass:**
+  - Full `pytest -vv --tb=short --no-header` diffs unlocked `add_type_hints_flags` (4 steps) by surfacing `typing.List[str] != list[str]` instead of `... use -vv to show`.
+  - Distinguishing `def`-to-`lambda` rewrites in `validate_python_symbol_preservation()` unlocked `extract_normalize_helper` (5 steps).
+  - Hybrid `search_symbols()` (`[References]` call sites) + `refactor` `min_steps=10` unlocked multi-file `refactor_rename_multi_file`.
+- **KV-cache efficiency stayed at 85.8% with 0 prefix invalidations:** Pinned Turn-0 `[Repo]` maps + append-only `[Repo delta]` + watermarked compaction kept warm TTFT at **0.208s** across all 30 runs.
+
 ### On the stretch goal
 
 The original plan proposed a Go/gRPC layer for parallel multi-agent task splitting. On a
@@ -364,7 +410,8 @@ TRACE_PATH=$(.venv/bin/codeit edit \
 **Key flags for scripts:**
 - `--mode {direct,routed}` + `--router-backend {heuristic,llm}`: opt into task-specific prompt/preset routing.
 - `--edit-strategy {search_replace,udiff,whole_file}`: override the edit format (e.g. `whole_file` for small files on 3B models, `search_replace` for larger files).
-- `--max-steps`, `--max-edit-retries`, `--max-total-tokens`, `--max-wall-time`, `--max-context-tokens`: enforce hard resource bounds per run.
+- `--verify-on {done,edit}`: when to run `--verify` (`done` [default] verifies once edits finish and the model emits `done`; `edit` verifies eagerly after every `edit_file`).
+- `--max-steps`, `--max-edit-retries`, `--max-total-tokens` (optional hard cap; defaults to `max_steps × 0.75 × max_context_tokens`), `--max-wall-time`, `--max-context-tokens`: enforce hard resource bounds per run.
 - `--no-stream` / `--no-adaptive-max-tokens`: toggle Phase 7 optimizations for controlled comparisons.
 - `--plain`: disable Rich UI and emit raw pipe-friendly output.
 

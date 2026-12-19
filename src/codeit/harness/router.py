@@ -65,6 +65,8 @@ class RoutePreset(BaseModel):
     edit_strategy: EditStrategyName
     retrieval: RetrievalMode
     max_tokens: int
+    # Optional step floor for multi-file profiles (only applied when max_steps is default).
+    min_steps: int | None = None
 
 
 # Presets grounded in Phase 5 sweep results on 3B local models:
@@ -101,6 +103,7 @@ ROUTE_PRESETS: dict[TaskProfile, RoutePreset] = {
         edit_strategy="whole_file",
         retrieval="tree_sitter",
         max_tokens=1024,
+        min_steps=10,
     ),
     "api_docstring": RoutePreset(
         profile="api_docstring",
@@ -147,6 +150,7 @@ class ResolvedRoute(BaseModel):
     edit_strategy: EditStrategyName
     retrieval: RetrievalMode
     max_tokens: int
+    min_steps: int | None = None
 
 
 # Weighted regex rules for zero-latency deterministic routing.
@@ -494,4 +498,5 @@ def resolve_route(
         edit_strategy=edit_strategy_override or chosen_strategy,
         retrieval=retrieval_override or preset.retrieval,
         max_tokens=max_tokens_override if max_tokens_override is not None else preset.max_tokens,
+        min_steps=preset.min_steps,
     )

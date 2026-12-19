@@ -8,6 +8,7 @@ exhaustion from reasoning failure is one of the core measurements of the project
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 DEFAULT_MAX_OBS_CHARS = 4_000
@@ -65,6 +66,8 @@ class ContextManager:
         system_prompt: str,
         instruction: str,
         *,
+        repo_map: str | None = None,
+        repo_map_provider: Callable[[], str | None] | None = None,
         max_context_tokens: int = 3_500,
         max_obs_chars: int = DEFAULT_MAX_OBS_CHARS,
         high_water_ratio: float = DEFAULT_HIGH_WATER_RATIO,
@@ -72,6 +75,8 @@ class ContextManager:
     ) -> None:
         self.system_prompt = system_prompt
         self.instruction = instruction
+        self.repo_map = repo_map
+        self._repo_map_provider = repo_map_provider
         self.max_context_tokens = max_context_tokens
         self.max_obs_chars = max_obs_chars
         self.high_water_ratio = high_water_ratio
@@ -119,10 +124,14 @@ class ContextManager:
             )
         )
 
+    def set_repo_map(self, repo_map: str | None) -> None:
+        self.repo_map = repo_map
+
     def _assemble(self) -> list[dict[str, str]]:
+        first_user = f"{self.instruction}\n\n{self.repo_map}" if self.repo_map else self.instruction
         messages: list[dict[str, str]] = [
             {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": self.instruction},
+            {"role": "user", "content": first_user},
         ]
         if self.evicted_summaries:
             summary_block = "Earlier steps (older outputs evicted to fit context):\n" + "\n".join(
@@ -164,6 +173,12 @@ class ContextManager:
             if evicted_now > 0:
                 self.compaction_epochs += 1
                 self.last_prefix_invalidated = True
+                # Compaction already invalidated the prefix, so fold any structural
+                # deltas into a fresh live `[Repo]` snapshot at Turn 0.
+                if self._repo_map_provider is not None:
+                    self.repo_map = self._repo_map_provider()
+                    messages = self._assemble()
+                    est = self.estimate_tokens(messages)
 
         context_exhausted = est > self.max_context_tokens
         self._last_sent_chars = sum(len(m["content"]) for m in messages)

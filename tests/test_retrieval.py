@@ -73,3 +73,28 @@ def test_tree_sitter_finds_functions_classes_methods_and_docstrings(tmp_path: Pa
     # Path containment still enforced.
     esc = search_symbols(ws, "paginate", path="../outside")
     assert not esc.ok
+
+
+def test_tree_sitter_search_includes_cross_file_references(tmp_path: Path) -> None:
+    ws = _make_repo(
+        tmp_path,
+        {
+            "pkg/config.py": (
+                "def load_cfg(raw: dict[str, str]) -> dict[str, str]:\n    return raw\n"
+            ),
+            "pkg/loader.py": (
+                "from pkg.config import load_cfg\n\ndef build(raw):\n    return load_cfg(raw)\n"
+            ),
+            "pkg/runner.py": "from pkg.config import load_cfg\n",
+        },
+    )
+    res = search_symbols(ws, "load_cfg")
+    assert res.ok
+    assert "pkg/config.py:1-2: def load_cfg" in res.output
+    assert "[References]" in res.output
+    assert "pkg/loader.py:1: from pkg.config import load_cfg" in res.output
+    assert "pkg/loader.py:4:     return load_cfg(raw)" in res.output
+    assert "pkg/runner.py:1: from pkg.config import load_cfg" in res.output
+    # The definition line itself must not be duplicated under [References].
+    refs_section = res.output.split("[References]", 1)[1]
+    assert "pkg/config.py:1:" not in refs_section
