@@ -86,6 +86,7 @@ class RunFinished:
     total_wall_s: float
     mean_ttft_s: float | None
     mean_decode_tok_s: float | None
+    verified: bool | None = None
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,6 @@
 import argparse
 import shlex
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -35,6 +36,7 @@ from codeit.llm import (
     VllmBackend,
 )
 from codeit.ui import RichEvalUI, RichLoopUI
+from codeit.ui.interactive import DEFAULT_INTERACTIVE_TRACE_DIR, run_interactive_session
 
 _EDIT_STRATEGIES = ("search_replace", "udiff", "whole_file")
 _RETRIEVAL_MODES = ("tree_sitter", "grep")
@@ -160,6 +162,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"codeit {__version__}")
     sub = parser.add_subparsers(dest="command")
 
+    chat = sub.add_parser(
+        "chat",
+        help="start an interactive codeit session (also launched by bare `codeit` in a TTY)",
+    )
+    chat.add_argument(
+        "--repo",
+        type=Path,
+        default=Path("."),
+        help="target git repository (default: current directory)",
+    )
+    chat.add_argument(
+        "--trace-dir",
+        type=Path,
+        default=None,
+        help=f"directory for interactive traces (default: {DEFAULT_INTERACTIVE_TRACE_DIR})",
+    )
+    chat.add_argument(
+        "--backend",
+        choices=("ollama", "vllm"),
+        default=None,
+        help="override saved backend",
+    )
+    chat.add_argument("--model", default=None, help="override saved model ID")
+    chat.add_argument("--base-url", default=None, help="override backend base URL")
+    chat.add_argument(
+        "--verify",
+        default=None,
+        help='override verification command (e.g. --verify "pytest -q")',
+    )
+
     edit = sub.add_parser("edit", help="run the agent on a single instruction")
     edit.add_argument("instruction")
     edit.add_argument(
@@ -247,6 +279,15 @@ def _make_backend(args: argparse.Namespace) -> OllamaBackend | VllmBackend:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "chat":
+        return run_interactive_session(
+            repo_dir=args.repo,
+            trace_dir=args.trace_dir,
+            backend=args.backend,
+            model=args.model,
+            base_url=args.base_url,
+            verify_cmd=args.verify,
+        )
     if args.command == "edit":
         if args.backend == "stub":
             print(run_stub_loop(args.instruction, args.trace_dir))
@@ -369,5 +410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             backend.close()
         eval_ui.print_report(format_report(results))
     else:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return run_interactive_session()
         parser.print_help()
     return 0

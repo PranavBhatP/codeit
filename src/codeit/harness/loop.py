@@ -57,6 +57,7 @@ from codeit.tools import (
     PathContainmentError,
     RetrievalMode,
     Workspace,
+    WorkspaceCheckpoint,
     diff_repo_snapshots,
     dispatch_action,
     get_edit_strategy,
@@ -257,6 +258,8 @@ def run_model_loop(
     budget: BudgetConfig | None = None,
     require_clean: bool = True,
     revert_on_failure: bool = True,
+    checkpoint: WorkspaceCheckpoint | None = None,
+    session_context: str | None = None,
     config_extra: dict[str, Any] | None = None,
 ) -> Path:
     """Run the model loop and return the path of its JSONL trace.
@@ -529,6 +532,7 @@ def run_model_loop(
         ctx = ContextManager(
             system,
             instruction,
+            session_history=session_context,
             repo_map=repo_map_text,
             repo_map_provider=(
                 lambda: (
@@ -591,6 +595,7 @@ def run_model_loop(
                             evicted_steps=0,
                         )
                         if final_verify.ok:
+                            last_verify_passed = True
                             succeeded = True
                             final_status, final_error = "ok", None
                             trace.finish("ok")
@@ -1048,16 +1053,42 @@ def run_model_loop(
                     observation_content="\n\n".join(obs_parts),
                     summary=_summarize_turn(step_idx, action, tool_result, verify_result),
                 )
+        except KeyboardInterrupt:
+            final_status, final_error = "cancelled", "cancelled by user"
+            trace.finish("error", "cancelled by user", failure_category="runtime_error")
+            return trace.path
         finally:
             if revert_on_failure and not succeeded:
-                workspace.revert()
+                if checkpoint is not None:
+                    # Never delete the run's own trace directory if the caller placed
+                    # `--trace-dir` inside an un-gitignored target repo.
+                    preserve: list[str] = []
+                    resolved_trace_dir = trace_dir.resolve()
+                    if resolved_trace_dir.is_relative_to(workspace.root):
+                        rel = resolved_trace_dir.relative_to(workspace.root).as_posix()
+                        if rel and rel != ".":
+                            preserve.append(rel)
+                    workspace.restore_checkpoint(checkpoint, preserve_prefixes=preserve)
+                else:
+                    workspace.revert()
             if sink is not None:
+                diff_stat = ""
+                if succeeded:
+                    diff_stat = (
+                        workspace.diff_stat_from_checkpoint(checkpoint)
+                        if checkpoint is not None
+                        else workspace.diff_stat()
+                    )
+                verified_state = last_verify_passed if verify_argv else None
+                verified_state = (
+                    last_verify_passed if verify_argv else None
+                )
                 sink.emit(
                     RunFinished(
                         status=final_status,
                         error=final_error,
                         trace_path=str(trace.path),
-                        diff_stat=workspace.diff_stat() if succeeded else "",
+                        diff_stat=diff_stat,
                         total_steps=tracker.steps_used,
                         total_tokens=tracker.total_tokens_used,
                         total_wall_s=tracker.elapsed_s,
@@ -1067,5 +1098,6 @@ def run_model_loop(
                         mean_decode_tok_s=(
                             sum(decode_samples) / len(decode_samples) if decode_samples else None
                         ),
+                        verified=verified_state,
                     )
                 )

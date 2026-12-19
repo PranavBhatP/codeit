@@ -92,7 +92,26 @@ class EvalOutcome(BaseModel):
     verify_output: str = ""
 
 
-TraceRecord = Annotated[Header | Step | End | EvalOutcome, Field(discriminator="type")]
+class CommitEvent(BaseModel):
+    """Post-task LLM commit message generation and user review decision."""
+
+    type: Literal["commit"] = "commit"
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    prompt_version: str
+    model: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    wall_time_s: float = 0.0
+    generated_subject: str | None = None
+    final_subject: str | None = None
+    decision: Literal["committed", "edited_and_committed", "rejected", "error"]
+    commit_sha: str | None = None
+    staged_files: list[str] = Field(default_factory=list)
+
+
+TraceRecord = Annotated[
+    Header | Step | End | EvalOutcome | CommitEvent, Field(discriminator="type")
+]
 _record_adapter: TypeAdapter[TraceRecord] = TypeAdapter(TraceRecord)
 
 
@@ -182,11 +201,18 @@ def append_eval_outcome(path: Path, outcome: EvalOutcome) -> None:
         fh.flush()
 
 
-def read_trace(path: Path) -> list[Header | Step | End | EvalOutcome]:
+def append_commit_event(path: Path, event: CommitEvent) -> None:
+    """Append a `CommitEvent` record to an already-closed trace file."""
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(event.model_dump_json() + "\n")
+        fh.flush()
+
+
+def read_trace(path: Path) -> list[Header | Step | End | EvalOutcome | CommitEvent]:
     """Parse a trace file. A truncated last line (a killed process) is dropped, but a
     malformed line anywhere else raises, because that means a real bug."""
     lines = path.read_text(encoding="utf-8").splitlines()
-    records: list[Header | Step | End | EvalOutcome] = []
+    records: list[Header | Step | End | EvalOutcome | CommitEvent] = []
     for i, line in enumerate(lines):
         try:
             records.append(_record_adapter.validate_json(line))

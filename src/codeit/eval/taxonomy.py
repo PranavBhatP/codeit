@@ -16,7 +16,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from codeit.harness.guards import action_fingerprint, detect_loop_in_history
-from codeit.harness.trace import End, EvalOutcome, Header, Step, read_trace
+from codeit.harness.trace import End, Step, TraceRecord, read_trace
 
 FailureCategory = Literal[
     "bad_edit_format",
@@ -68,7 +68,7 @@ def _is_edit_format_failure(output: str) -> bool:
 
 
 def classify_trace(
-    records: Sequence[Header | Step | End | EvalOutcome],
+    records: Sequence[TraceRecord],
     *,
     passed: bool | None = None,
     verify_output: str | None = None,

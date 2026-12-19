@@ -25,7 +25,7 @@ from codeit.tools.retrieval import (
 )
 from codeit.tools.run import run_command
 from codeit.tools.search import search
-from codeit.tools.workspace import PathContainmentError, Workspace
+from codeit.tools.workspace import PathContainmentError, Workspace, WorkspaceCheckpoint
 
 __all__ = [
     "DEFAULT_REPO_MAP_CTX_RATIO",
@@ -41,6 +41,7 @@ __all__ = [
     "UdiffStrategy",
     "WholeFileStrategy",
     "Workspace",
+    "WorkspaceCheckpoint",
     "diff_repo_snapshots",
     "dispatch_action",
     "extract_python_symbols",

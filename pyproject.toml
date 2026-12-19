@@ -9,6 +9,7 @@ description = "A from-scratch agentic coding harness for local LLMs"
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28.1",
+    "prompt_toolkit>=3.0",
     "pydantic>=2",
     "rich>=13.7",
     "tree-sitter>=0.23",

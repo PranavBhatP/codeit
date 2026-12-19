@@ -66,6 +66,7 @@ class ContextManager:
         system_prompt: str,
         instruction: str,
         *,
+        session_history: str | None = None,
         repo_map: str | None = None,
         repo_map_provider: Callable[[], str | None] | None = None,
         max_context_tokens: int = 3_500,
@@ -75,6 +76,7 @@ class ContextManager:
     ) -> None:
         self.system_prompt = system_prompt
         self.instruction = instruction
+        self.session_history = session_history
         self.repo_map = repo_map
         self._repo_map_provider = repo_map_provider
         self.max_context_tokens = max_context_tokens
@@ -128,7 +130,14 @@ class ContextManager:
         self.repo_map = repo_map
 
     def _assemble(self) -> list[dict[str, str]]:
-        first_user = f"{self.instruction}\n\n{self.repo_map}" if self.repo_map else self.instruction
+        # Pin session history and the initial repo map inside Turn 0 so every
+        # subsequent step in the task stays strictly append-only for KV caching.
+        turn0_parts = [self.instruction]
+        if self.session_history:
+            turn0_parts.append(self.session_history)
+        if self.repo_map:
+            turn0_parts.append(self.repo_map)
+        first_user = "\n\n".join(turn0_parts)
         messages: list[dict[str, str]] = [
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": first_user},

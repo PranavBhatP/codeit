@@ -56,3 +56,5 @@ scenarios.
 | `test-4` | Nested package refactor | `app/{core,billing,reports}/*.py` | `search` caller discovery across nested dirs + rename + `KeyError` fix |
 | `test-5` | New file creation | *(initially empty)* | `create_file` routing + creating Python modules from scratch |
 | `test-6` | Log parser + real data file | `logparse/{parser,report}.py`, `sample.log` | Non-Python data file in repo, string parsing (`"42ms"`), malformed/blank lines, empty-input safety |
+| `test-7` | Low-context self-verified CLI script | `expenses.py`, `expenses.csv` | No `--verify` & no filenames in prompt; model must discover files, run script via `run_command`, fix `int()` crash + cancelled-row filtering, and verify stdout itself |
+| `test-8` | Interactive multi-turn task store | `tasks.py`, `main.py` | Multi-turn `codeit chat` workflow: Turn 1 bug fix (`complete()` index bug) → Keep uncommitted → Turn 2 follow-up feature (`pending_only` filter / blank-title validation) → review + LLM commit → `/undo` |

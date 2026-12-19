@@ -345,3 +345,32 @@ def test_search_replace_ws_word_boundary_ambiguity_and_closest_line_hints(
     assert "Closest lines in file:" in miss.output
     assert "latency_ms=int(parts[4])," in miss.output
     assert ws.is_clean()
+
+
+def test_validate_python_syntax_generic_json_encoding_hints() -> None:
+    from codeit.tools.edits.validate import validate_python_syntax
+
+    # 1. Double-escaped `\n` literal text triggers the literal whitespace hint.
+    escaped_err = validate_python_syntax(
+        "mod.py",
+        "def f(x):\n    if x:\\n        return 1\n",
+    )
+    assert escaped_err is not None
+    assert "literal '\\n'/'\\t'" in escaped_err
+
+    # 2. Unquoted leading prose that parses cleanly once wrapped triggers the docstring hint.
+    prose_err = validate_python_syntax(
+        "mod.py",
+        (
+            "Helper utilities for data normalization.\n\n"
+            "def norm(x: str) -> str:\n    return x.strip()\n"
+        ),
+    )
+    assert prose_err is not None
+    assert "module docstring" in prose_err
+
+    # 3. Genuine line-1 Python syntax errors must NOT trigger the docstring hint.
+    code_err = validate_python_syntax("mod.py", "import os sys\nx = 1\n")
+    assert code_err is not None
+    assert "module docstring" not in code_err
+    assert "literal '\\n'/'\\t'" not in code_err

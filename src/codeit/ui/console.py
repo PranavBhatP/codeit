@@ -318,14 +318,22 @@ class RichLoopUI:
     def _on_run_finished(self, ev: RunFinished) -> None:
         self._stop_live()
 
-        status_map = {
-            "ok": ("✓ Done", "green"),
-            "budget_exhausted": ("✗ Budget Exhausted", "yellow"),
-            "loop_detected": ("✗ Loop Detected", "yellow"),
-            "context_exhausted": ("✗ Context Exhausted", "red"),
-            "error": ("✗ Error", "red"),
-        }
-        badge, color = status_map.get(ev.status, (ev.status, "white"))
+        if ev.status == "ok":
+            if ev.verified is True:
+                badge, color = ("✓ Done (verified)", "green")
+            elif ev.verified is None:
+                badge, color = ("✓ Done (unverified)", "yellow")
+            else:
+                badge, color = ("✓ Done", "green")
+        else:
+            status_map = {
+                "cancelled": ("✗ Cancelled", "yellow"),
+                "budget_exhausted": ("✗ Budget Exhausted", "yellow"),
+                "loop_detected": ("✗ Loop Detected", "yellow"),
+                "context_exhausted": ("✗ Context Exhausted", "red"),
+                "error": ("✗ Error", "red"),
+            }
+            badge, color = status_map.get(ev.status, (ev.status, "white"))
 
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="dim", justify="right", no_wrap=True)

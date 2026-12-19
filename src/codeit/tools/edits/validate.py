@@ -15,6 +15,45 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+_CODE_LINE_PREFIXES = ("import ", "from ", "def ", "class ", "async ", "@")
+
+
+def _syntax_error_hint(
+    rel_path: str,
+    lines: list[str],
+    exc: SyntaxError,
+    offending_line: str | None,
+) -> str:
+    """Return a general diagnostic hint for common JSON-encoding Python syntax mistakes."""
+    msg_lower = (exc.msg or "").lower()
+    if offending_line is not None and "line continuation character" in msg_lower:
+        if "\\n" in offending_line or "\\t" in offending_line:
+            return (
+                " Hint: offending line contains literal '\\n'/'\\t' text instead of real "
+                "newlines/tabs; emit actual whitespace (single-escaped in JSON)."
+            )
+
+    if exc.lineno == 1 and offending_line is not None:
+        stripped = offending_line.strip()
+        if (
+            stripped
+            and not stripped.startswith(("#", '"', "'"))
+            and not stripped.startswith(_CODE_LINE_PREFIXES)
+        ):
+            # Only suggest a docstring wrapper if quoting line 1 makes the entire module valid.
+            quote = '"""' if '"""' not in stripped else "'''"
+            if quote not in stripped:
+                candidate = "\n".join([f"{quote}{stripped}{quote}", *lines[1:]])
+                try:
+                    ast.parse(candidate, filename=rel_path)
+                except SyntaxError:
+                    return ""
+                return (
+                    " Hint: line 1 looks like unquoted prose — if it is a module docstring, "
+                    "wrap it in triple quotes ('''...''' or \"\"\"...\"\"\"), or prefix with '#'."
+                )
+    return ""
+
 
 def validate_python_syntax(rel_path: str, content: str) -> str | None:
     """Return an error message if `rel_path` is a `.py` file that fails to parse."""
@@ -26,13 +65,16 @@ def validate_python_syntax(rel_path: str, content: str) -> str | None:
         lineno = f" (line {exc.lineno})" if exc.lineno is not None else ""
         msg = exc.msg or "invalid syntax"
         offending = ""
-        if exc.lineno is not None:
-            lines = content.splitlines()
-            if 1 <= exc.lineno <= len(lines):
-                offending = f" -> {lines[exc.lineno - 1]!r}"
-        return (
+        offending_line: str | None = None
+        lines = content.splitlines()
+        if exc.lineno is not None and 1 <= exc.lineno <= len(lines):
+            offending_line = lines[exc.lineno - 1]
+            offending = f" -> {offending_line!r}"
+        hint = _syntax_error_hint(rel_path, lines, exc, offending_line)
+        base = (
             f"python syntax error in {rel_path}{lineno}: {msg}{offending} (file was not modified)"
         )
+        return f"{base}.{hint}" if hint else base
     return None
 
 

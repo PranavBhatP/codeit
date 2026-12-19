@@ -132,7 +132,7 @@ def test_rich_loop_ui_renders_header_diff_verify_budget_and_clean_trace(tmp_path
     assert "+    return a + b" in rendered
     assert "✓ Verification passed" in rendered
     assert "Step 2/8" in rendered
-    assert "✓ Done" in rendered
+    assert "✓ Done (verified)" in rendered
     assert trace_path.name in rendered
 
     # Zero ANSI escape sequences may ever leak into the JSONL trace on disk.
@@ -216,3 +216,35 @@ def test_rich_eval_ui_plain_vs_tty_and_progress(
     rc = main(["eval", "--report-from", str(tmp_path), "--plain"])
     assert rc == 0
     assert "No eval traces found" in capsys.readouterr().out
+
+
+def test_rich_loop_ui_marks_unverified_done_when_no_verify_cmd(tmp_path: Path) -> None:
+    repo = tmp_path / "unverified-repo"
+    traces = tmp_path / "traces"
+    _make_repo(repo, {"mod.py": "x = 1\n"})
+
+    backend = _mock_backend(
+        [
+            json.dumps({"action": "read_file", "path": "mod.py"}),
+            json.dumps({"action": "edit_file", "path": "mod.py", "content": "x = 2\n"}),
+            json.dumps({"action": "done", "summary": "Set x = 2"}),
+        ]
+    )
+    console = Console(record=True, force_terminal=True, width=100)
+    ui = RichLoopUI(console=console, live_spinner=False)
+    try:
+        run_model_loop(
+            "Change x to 2 in mod.py",
+            traces,
+            backend,
+            repo_dir=repo,
+            mode="direct",
+            edit_strategy="whole_file",
+            verify_argv=None,
+            sink=ui,
+        )
+    finally:
+        backend.close()
+
+    rendered = console.export_text()
+    assert "✓ Done (unverified)" in rendered
