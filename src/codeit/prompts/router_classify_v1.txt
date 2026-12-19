@@ -6,6 +6,7 @@ Profiles:
 - "helper_extract": extracting duplicated code into a shared helper function
 - "refactor": renaming symbols across files, converting dicts to dataclasses, replacing if/elif with dispatch tables
 - "api_docstring": adding parameters/defaults, changing return types/structures, updating docstrings
+- "create_file": creating a brand-new file, script, or module from scratch
 - "general": ambiguous or does not clearly fit one profile above
 
 Return JSON:

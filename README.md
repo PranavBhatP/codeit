@@ -250,6 +250,12 @@ codeit eval --report-from traces/sweep-ablation
 codeit eval --report-from traces/sweep-models
 ```
 
+> **Optional server-side 6GB VRAM speedups:** When serving locally, you can pair `codeit`'s
+> prefix-stable epoch compaction and streaming TTFT telemetry with server flags such as
+> `OLLAMA_KV_CACHE_TYPE=q8_0` (halves KV-cache VRAM on 7B) or vLLM's
+> `--enable-prefix-caching` + `--speculative-config '{"method":"ngram","num_speculative_tokens":5,"prompt_lookup_max":4}'`
+> (lossless prompt-lookup speedup for `whole_file` edits).
+
 ### Harness Ablation Results (`ollama / qwen2.5-coder:3b`, RTX 3050 6GB)
 
 Generated directly from `traces/sweep-ablation/` (105 runs, ~16 min wall time) via `codeit eval --report-from traces/sweep-ablation`:
@@ -324,6 +330,87 @@ measured: a **scheduling proxy in front of vLLM** — prefix-cache-aware routing
 share long system-prompt prefixes, so routing by prefix is a real win), admission control
 under VRAM pressure, request queueing with per-task budgets, and metrics. Same systems
 depth, aimed at a bottleneck the traces prove exists.
+
+---
+
+## Scripting Guide
+
+`codeit` is designed to be easy to automate from both shell scripts and Python.
+
+### 1. Shell & Batch Automation
+
+Use `--plain` whenever stdout is captured or piped so Rich spinners and ANSI colors are suppressed and raw paths/Markdown are emitted cleanly:
+
+```bash
+# Single edit in a clean git repo (prints the trace path on stdout)
+TRACE_PATH=$(.venv/bin/codeit edit \
+  --repo /path/to/repo \
+  --mode routed \
+  --verify "pytest -q" \
+  --plain \
+  "Fix the off-by-one bug in paginate.py")
+
+# Run a targeted subset of benchmark tasks and save a Markdown report
+.venv/bin/codeit eval \
+  --tasks fix_empty_input,add_type_hints_vec \
+  --mode routed \
+  --plain > report.md
+
+# Resumable overnight sweep + offline report regeneration
+.venv/bin/codeit eval --sweep ablation --backend ollama --sweep-dir traces/my-sweep --resume --plain
+.venv/bin/codeit eval --report-from traces/my-sweep --plain > ablation.md
+```
+
+**Key flags for scripts:**
+- `--mode {direct,routed}` + `--router-backend {heuristic,llm}`: opt into task-specific prompt/preset routing.
+- `--edit-strategy {search_replace,udiff,whole_file}`: override the edit format (e.g. `whole_file` for small files on 3B models, `search_replace` for larger files).
+- `--max-steps`, `--max-edit-retries`, `--max-total-tokens`, `--max-wall-time`, `--max-context-tokens`: enforce hard resource bounds per run.
+- `--no-stream` / `--no-adaptive-max-tokens`: toggle Phase 7 optimizations for controlled comparisons.
+- `--plain`: disable Rich UI and emit raw pipe-friendly output.
+
+### 2. Python API
+
+You can drive the loop, backends, eval runner, and trace analyzer directly from Python:
+
+```python
+from pathlib import Path
+from codeit.harness.budget import BudgetConfig
+from codeit.harness.loop import run_model_loop
+from codeit.harness.trace import End, Step, read_trace
+from codeit.eval import classify_trace_file, format_sweep_report, run_eval
+from codeit.llm import OllamaBackend
+
+backend = OllamaBackend(model="qwen2.5-coder:3b")
+try:
+    trace_path = run_model_loop(
+        "Fix average() in stats.py so it returns 0.0 on an empty list.",
+        Path("traces"),
+        backend,
+        repo_dir=Path("/path/to/clean-repo"),
+        mode="routed",
+        verify_argv=["pytest", "-q"],
+        budget=BudgetConfig(max_steps=8, max_edit_retries=3),
+    )
+finally:
+    backend.close()
+
+records = read_trace(trace_path)
+end = next(r for r in reversed(records) if isinstance(r, End))
+steps = [r for r in records if isinstance(r, Step)]
+print(f"status={end.status}, steps={len(steps)}")
+```
+
+### 3. Inspecting Traces with `jq`
+
+Every run writes a self-contained JSONL file (`Header`, `Step*`, `End`, and `EvalOutcome` on eval runs):
+
+```bash
+# View run config and final status
+jq 'select(.type == "header" or .type == "end" or .type == "eval")' traces/<run>.jsonl
+
+# Summarize per-step action, TTFT, decode tok/s, and prefix cache hits
+jq -c 'select(.type == "step") | {step, action: .parsed_action.action, ok: .tool_result.ok, ttft_s, decode_tok_s, cached_tokens, guard_event}' traces/<run>.jsonl
+```
 
 ---
 

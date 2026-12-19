@@ -42,6 +42,10 @@ class TraceSummary(BaseModel):
     completion_tokens: int
     wall_time_s: float
     step_tps: list[float]
+    step_ttft_s: list[float] = []
+    step_decode_tps: list[float] = []
+    cached_tokens: int = 0
+    prefix_invalidations: int = 0
     fallback_steps: int
     failure: FailureClassification | None = None
 
@@ -93,6 +97,10 @@ def load_eval_traces(trace_dir: Path) -> list[TraceSummary]:
                 completion_tokens=sum(s.completion_tokens or 0 for s in steps),
                 wall_time_s=sum(s.wall_time_s for s in steps),
                 step_tps=[s.tokens_per_sec for s in steps if s.tokens_per_sec is not None],
+                step_ttft_s=[s.ttft_s for s in steps if s.ttft_s is not None],
+                step_decode_tps=[s.decode_tok_s for s in steps if s.decode_tok_s is not None],
+                cached_tokens=sum(s.cached_tokens or 0 for s in steps),
+                prefix_invalidations=sum(1 for s in steps if s.prefix_invalidated),
                 fallback_steps=sum(1 for s in steps if s.parse_path in ("fallback", "failed")),
                 failure=classification,
             )
@@ -278,6 +286,34 @@ def format_sweep_report(trace_dir: Path) -> str:
     failures = [x.failure for x in items if x.failure is not None]
     if failures:
         sections.append(format_taxonomy_table(failures))
+
+    # 5. Split Inference Telemetry (only emitted when streaming TTFT/decode data is present).
+    streamed_items = [x for x in items if x.step_ttft_s or x.step_decode_tps]
+    if streamed_items:
+        by_bm: dict[str, list[TraceSummary]] = defaultdict(list)
+        for x in streamed_items:
+            by_bm[f"{x.backend} / {x.model}"].append(x)
+        t_lines = [
+            "### Inference Telemetry",
+            "",
+            "| backend / model | mean_ttft_s | decode_tok/s | cached_tok% | prefix_invalidations |",
+            "|---|---|---|---|---|",
+        ]
+        for label, grp in sorted(by_bm.items()):
+            ttfts = [t for x in grp for t in x.step_ttft_s]
+            decs = [d for x in grp for d in x.step_decode_tps]
+            total_prompt = sum(x.prompt_tokens for x in grp)
+            total_cached = sum(x.cached_tokens for x in grp)
+            inv = sum(x.prefix_invalidations for x in grp)
+            ttft_s = f"{sum(ttfts) / len(ttfts):.3f}" if ttfts else "-"
+            dec_s = f"{sum(decs) / len(decs):.1f}" if decs else "-"
+            cache_pct = (
+                f"{100.0 * total_cached / total_prompt:.1f}%"
+                if total_prompt > 0 and total_cached > 0
+                else "-"
+            )
+            t_lines.append(f"| {label} | {ttft_s} | {dec_s} | {cache_pct} | {inv} |")
+        sections.append("\n".join(t_lines))
 
     return "\n\n".join(sections)
 

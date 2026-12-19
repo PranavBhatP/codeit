@@ -150,4 +150,12 @@ def run_command(
 
     header = f"exit_code={proc.returncode}"
     output = f"{header}\n{combined}" if combined else header
+    is_pytest = Path(argv[0]).name == "pytest" or (
+        len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest"
+    )
+    if proc.returncode == 5 and is_pytest:
+        output += (
+            "\n(note: pytest exit_code=5 means no test files exist in this repo — "
+            "verify with python instead, or emit done if your edit is complete)"
+        )
     return ToolResult(ok=(proc.returncode == 0), output=output)

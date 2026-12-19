@@ -56,6 +56,12 @@ class Step(BaseModel):
     evicted_steps: int = 0
     # Phase 4: loop-guard nudge/halt annotation (None when guard did not fire).
     guard_event: str | None = None
+    # Phase 7: split prefill/decode telemetry, prefix cache stability, adaptive max_tokens.
+    ttft_s: float | None = None
+    decode_tok_s: float | None = None
+    cached_tokens: int | None = None
+    prefix_invalidated: bool = False
+    turn_max_tokens: int | None = None
 
 
 EndStatus = Literal["ok", "error", "budget_exhausted", "context_exhausted", "loop_detected"]

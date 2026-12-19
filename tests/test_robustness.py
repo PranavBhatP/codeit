@@ -13,6 +13,7 @@ from codeit.actions import (
     EditFileUdiff,
     EditFileWholeFile,
     ReadFile,
+    RunCommand,
     Search,
 )
 from codeit.harness.budget import BudgetConfig
@@ -107,6 +108,8 @@ def test_search_replace_rejects_noop_and_python_syntax_error(tmp_path: Path) -> 
     )
     assert not bad_syntax.ok
     assert "syntax error" in bad_syntax.output.lower()
+    assert "return a + (b" in bad_syntax.output
+    assert "file was not modified" in bad_syntax.output
     assert ws.is_clean()
 
 
@@ -144,6 +147,20 @@ def test_whole_file_rejects_whitespace_noop_and_syntax_error_without_stray_dirs(
     assert "syntax error" in bad_new.output.lower()
     assert not (tmp_path / "nested").exists()
     assert ws.is_clean()
+
+    # Copied sequential `read_file` line-number prefixes (`1: `, `2: `) are stripped cleanly.
+    numbered = dispatch_action(
+        ws,
+        EditFileWholeFile(
+            action="edit_file",
+            path="calc.py",
+            content="1: def f() -> int:\n2:     return 42\n",
+        ),
+        edit_strategy=strat,
+    )
+    assert numbered.ok
+    assert "stripped line-number prefixes" in numbered.output
+    assert (tmp_path / "calc.py").read_text(encoding="utf-8") == "def f() -> int:\n    return 42\n"
 
 
 def test_udiff_rejects_empty_diff_git_escape_and_rolls_back_multi_file_syntax_error(
@@ -266,7 +283,9 @@ def test_multi_file_edit_across_turns_survives_rejected_edit(tmp_path: Path) -> 
     assert isinstance(records[-1], End)
     assert records[-1].status == "ok"
     assert not steps[1].tool_result.ok  # syntax-rejected turn
-    assert steps[2].verify_result is not None and steps[2].verify_result.ok
+    # Multi-file task auto-defers verification until `done` (step 3).
+    assert steps[2].verify_result is None
+    assert steps[3].verify_result is not None and steps[3].verify_result.ok
     assert (repo / "a.py").read_text(encoding="utf-8") == "VAL = 2\n"
     assert "return VAL * 2" in (repo / "b.py").read_text(encoding="utf-8")
 
@@ -348,3 +367,9 @@ def test_empty_instruction_and_tool_edge_cases(tmp_path: Path) -> None:
     blank_search = dispatch_action(ws, Search(action="search", query="   "), retrieval="grep")
     assert not blank_search.ok
     assert "empty" in blank_search.output.lower()
+
+    # Running pytest in a repo with no test files includes the exit_code=5 hint.
+    no_tests = dispatch_action(ws, RunCommand(action="run_command", argv=["pytest", "-q"]))
+    assert not no_tests.ok
+    assert "exit_code=5" in no_tests.output
+    assert "no test files exist" in no_tests.output

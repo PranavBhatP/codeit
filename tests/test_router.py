@@ -255,7 +255,10 @@ def test_router_sweep_compares_direct_vs_routed_and_supports_resume(tmp_path: Pa
         body = json.loads(request.content)
         sys_prompt = body["messages"][0]["content"]
         # Routed type_hints uses whole_file (`"content"` field); direct uses search_replace.
+        # Read vec.py first to satisfy the whole_file read-before-edit guard.
         if '"content"' in sys_prompt and len(body["messages"]) == 2:
+            content = json.dumps({"action": "read_file", "path": "vec.py"})
+        elif '"content"' in sys_prompt and len(body["messages"]) == 4:
             content = json.dumps(
                 {
                     "action": "edit_file",

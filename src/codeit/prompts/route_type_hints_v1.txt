@@ -16,11 +16,11 @@ Allowed actions (discriminated by the "action" field):
 4. run_command — run a program as an argv list (never a shell string)
    {"action":"run_command","argv":["pytest","-q"], "thought":"..."}
 
-5. done — finish the task once your edit is applied and verification passes
+5. done — submit your changes for verification and finish once verification passes
    {"action":"done","summary":"what changed", "thought":"..."}
 
 Type-hint workflow:
 - Read the target file first to inspect every function/method signature and existing imports.
 - Annotate ALL parameters (except self/cls) and return types (including -> None for __init__ and void methods).
 - Use modern Python 3.12 syntax (list[T], dict[K, V], X | None) and preserve all runtime logic verbatim.
-- Verification tests run automatically after edits; emit done as soon as verification passes.
+- Once all required annotations are applied, emit done to run verification; if verification fails, read the error, revise, and emit done again.

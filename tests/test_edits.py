@@ -175,3 +175,53 @@ def test_schema_and_parser_parameterized_by_edit_strategy() -> None:
     )
     assert isinstance(act_w, EditFileWholeFile)
     assert path_w == "constrained"
+
+
+def test_whole_file_symbol_preservation_guard(tmp_path: Path) -> None:
+    from codeit.tools.edits.whole_file import WholeFileStrategy
+
+    original = (
+        "class LogEntry:\n    pass\n\n\n"
+        "def parse_line(s: str) -> str:\n    return s\n\n\n"
+        "def parse_log(t: str) -> list[str]:\n    return [parse_line(t)]\n"
+    )
+    ws = _make_repo(tmp_path, {"parser.py": original})
+
+    # Partial rewrite that drops LogEntry and parse_log -> rejected, file untouched!
+    strat = WholeFileStrategy()
+    bad = strat.apply(
+        ws,
+        EditFileWholeFile(
+            action="edit_file",
+            path="parser.py",
+            content="def parse_line(s: str) -> str:\n    return s.strip()\n",
+        ),
+    )
+    assert not bad.ok
+    assert "LogEntry" in bad.output
+    assert "parse_log" in bad.output
+    assert (tmp_path / "parser.py").read_text(encoding="utf-8") == original
+
+    # Complete rewrite keeping all existing symbols -> allowed!
+    good = strat.apply(
+        ws,
+        EditFileWholeFile(
+            action="edit_file",
+            path="parser.py",
+            content=original.replace("return s", "return s.strip()"),
+        ),
+    )
+    assert good.ok
+    assert "return s.strip()" in (tmp_path / "parser.py").read_text(encoding="utf-8")
+
+    # Intentional refactor/removal with allow_symbol_removal=True -> allowed!
+    refactor_strat = WholeFileStrategy(allow_symbol_removal=True)
+    removed = refactor_strat.apply(
+        ws,
+        EditFileWholeFile(
+            action="edit_file",
+            path="parser.py",
+            content="def parse_line(s: str) -> str:\n    return s.strip()\n",
+        ),
+    )
+    assert removed.ok

@@ -36,3 +36,29 @@ class VllmBackend(OpenAICompatBackend):
         # vLLM picks this up from the OpenAI-compat extra body; not a standard
         # OpenAI field, which is exactly why the backends are separate classes.
         body["guided_json"] = schema
+
+    def probe_context_length(self, *, timeout_s: float = 2.0) -> tuple[int, str] | None:
+        """Read vLLM's pre-allocated `max_model_len` from `GET /v1/models`."""
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        try:
+            resp = self._get_client().get(
+                f"{self.base_url}/v1/models",
+                headers=headers,
+                timeout=timeout_s,
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json().get("data") or []
+            if not isinstance(data, list):
+                return None
+            matched = [
+                item for item in data if isinstance(item, dict) and item.get("id") == self.model
+            ]
+            target = matched[0] if matched else (data[0] if len(data) == 1 else None)
+            if isinstance(target, dict):
+                max_len = target.get("max_model_len")
+                if isinstance(max_len, int) and max_len > 0:
+                    return max_len, "vllm_models"
+        except Exception:
+            pass
+        return None

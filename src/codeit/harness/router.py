@@ -14,17 +14,23 @@ fall back cleanly to the `general` preset (equivalent to `--mode direct`).
 
 from __future__ import annotations
 
+import math
 import re
 import time
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
 from codeit.actions.parse import _extract_json_object
 from codeit.actions.schema import DEFAULT_EDIT_STRATEGY, EditStrategyName
+from codeit.harness.budget import DEFAULT_ADAPTIVE_MAX_TOKENS_CAP
+from codeit.harness.context import DEFAULT_CHARS_PER_TOKEN
 from codeit.llm.base import Backend
 from codeit.prompts import load_prompt
 from codeit.tools.retrieval import DEFAULT_RETRIEVAL_MODE, RetrievalMode
+from codeit.tools.search import _iter_files
+from codeit.tools.workspace import PathContainmentError, Workspace
 
 RunMode = Literal["direct", "routed"]
 DEFAULT_RUN_MODE: RunMode = "direct"
@@ -38,10 +44,15 @@ TaskProfile = Literal[
     "helper_extract",
     "refactor",
     "api_docstring",
+    "create_file",
     "general",
 ]
 
 DEFAULT_MIN_CONFIDENCE = 0.55
+# A whole_file edit appears twice in context (read_file + edit_file) plus JSON framing;
+# keeping target files <= 25% of max_context_tokens guarantees comfortable headroom across
+# any model/GPU context ceiling without hardcoding a magic line count.
+DEFAULT_WHOLE_FILE_CTX_RATIO = 0.25
 ROUTER_PROMPT_VERSION = "router_classify_v1"
 GENERAL_PROMPT_VERSION = "system_v3"
 
@@ -57,18 +68,18 @@ class RoutePreset(BaseModel):
 
 
 # Presets grounded in Phase 5 sweep results on 3B local models:
-# - `type_hints`, `helper_extract`, `refactor`, and `api_docstring` frequently touch
-#   multiple lines/signatures where `whole_file` + `max_tokens=1024` avoids `search_replace`
-#   match failures and `512`-token mid-JSON truncation.
-# - `bug_fix` defaults to `search_replace` for crisp minimal fixes; `general` matches
-#   `--mode direct` so low-confidence fallbacks are never worse than baseline.
+# - `whole_file` outperformed `search_replace` 53.3% vs 20.0% on 3B while avoiding
+#   partial-line substring mismatches (e.g. stray trailing parens), so all specialist
+#   presets default to `whole_file` with generous `max_tokens` (explicit `--edit-strategy`
+#   still overrides any preset).
+# - `general` matches `--mode direct` so low-confidence fallbacks never change baseline.
 ROUTE_PRESETS: dict[TaskProfile, RoutePreset] = {
     "bug_fix": RoutePreset(
         profile="bug_fix",
         prompt_version="route_bug_fix_v1",
-        edit_strategy="search_replace",
+        edit_strategy="whole_file",
         retrieval="tree_sitter",
-        max_tokens=512,
+        max_tokens=768,
     ),
     "type_hints": RoutePreset(
         profile="type_hints",
@@ -94,6 +105,13 @@ ROUTE_PRESETS: dict[TaskProfile, RoutePreset] = {
     "api_docstring": RoutePreset(
         profile="api_docstring",
         prompt_version="route_api_v1",
+        edit_strategy="whole_file",
+        retrieval="tree_sitter",
+        max_tokens=1024,
+    ),
+    "create_file": RoutePreset(
+        profile="create_file",
+        prompt_version="route_create_file_v1",
         edit_strategy="whole_file",
         retrieval="tree_sitter",
         max_tokens=1024,
@@ -183,7 +201,81 @@ _HEURISTIC_RULES: dict[TaskProfile, list[tuple[re.Pattern[str], float, str]]] = 
         ),
         (re.compile(r"\bbreaking\s+ties?\b|\btie[- ]?break", re.I), 2.5, "sort tie-breaking"),
     ],
+    "create_file": [
+        (
+            re.compile(r"\b(?:create|write|add)\s+(?:a\s+)?new\s+(?:file|script|module)\b", re.I),
+            4.0,
+            "create new file/module",
+        ),
+        (
+            re.compile(r"\bcreate\s+[\w./-]+\.py\b", re.I),
+            3.5,
+            "create named python file",
+        ),
+        (
+            re.compile(r"\bfrom\s+scratch\b", re.I),
+            2.0,
+            "from scratch",
+        ),
+    ],
 }
+
+_MENTIONED_FILE_RE = re.compile(r"\b([\w./-]+\.py)\b")
+
+
+def select_edit_strategy_for_context(
+    workspace: Workspace,
+    instruction: str,
+    *,
+    max_context_tokens: int,
+    max_tokens_cap: int = DEFAULT_ADAPTIVE_MAX_TOKENS_CAP,
+    ctx_ratio: float = DEFAULT_WHOLE_FILE_CTX_RATIO,
+) -> tuple[EditStrategyName, str]:
+    """Choose `whole_file` vs. `search_replace` from target token size vs. context ceiling.
+
+    Uses `whole_file` when target file(s) fit cleanly within `ctx_ratio * max_context_tokens`
+    AND within a single completion (`max_tokens_cap`), otherwise falls back to `search_replace`
+    so large files never blow the context window or truncate mid-JSON.
+    """
+    candidates: list[Path] = []
+    for raw in _MENTIONED_FILE_RE.findall(instruction):
+        try:
+            resolved = workspace.resolve_path(raw)
+        except PathContainmentError:
+            continue
+        if resolved.exists() and resolved.is_file():
+            candidates.append(resolved)
+
+    if not candidates:
+        candidates = [p for p in _iter_files(workspace.root) if p.suffix == ".py"]
+
+    if not candidates:
+        return "whole_file", "no existing python files -> whole_file"
+
+    max_file_tokens = 0
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        est = max(1, math.ceil(len(text) / DEFAULT_CHARS_PER_TOKEN))
+        if est > max_file_tokens:
+            max_file_tokens = est
+
+    ctx_ceiling = int(max_context_tokens * ctx_ratio)
+    fits_ctx = max_file_tokens <= ctx_ceiling
+    fits_output = (int(max_file_tokens * 1.4) + 192) <= max_tokens_cap
+
+    if fits_ctx and fits_output:
+        return (
+            "whole_file",
+            f"target ~{max_file_tokens} tok <= {int(ctx_ratio * 100)}% of {max_context_tokens} ctx",
+        )
+    return (
+        "search_replace",
+        f"target ~{max_file_tokens} tok exceeds whole_file budget "
+        f"(ctx cap {ctx_ceiling}, out cap {max_tokens_cap})",
+    )
 
 
 def route_heuristic(instruction: str) -> RouteDecision:
@@ -317,6 +409,8 @@ def resolve_route(
     mode: RunMode = DEFAULT_RUN_MODE,
     router_backend: RouterBackend = DEFAULT_ROUTER_BACKEND,
     backend: Backend | None = None,
+    workspace: Workspace | None = None,
+    max_context_tokens: int | None = None,
     constrain: bool = True,
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
     default_prompt_version: str = GENERAL_PROMPT_VERSION,
@@ -332,7 +426,8 @@ def resolve_route(
 
     In `direct` mode, returns the caller's exact defaults/overrides with no routing.
     In `routed` mode, classifies once upfront and applies the matching preset while
-    still letting any explicit user CLI override take precedence.
+    sizing `whole_file` vs. `search_replace` against `max_context_tokens` when a
+    workspace is provided. Any explicit user CLI override always takes precedence.
     """
     if mode == "direct":
         return ResolvedRoute(
@@ -378,11 +473,25 @@ def resolve_route(
             )
 
     preset = ROUTE_PRESETS[decision.profile]
+    chosen_strategy: EditStrategyName = preset.edit_strategy
+    if (
+        edit_strategy_override is None
+        and workspace is not None
+        and max_context_tokens is not None
+        and decision.profile != "create_file"
+    ):
+        chosen_strategy, _ = select_edit_strategy_for_context(
+            workspace,
+            instruction,
+            max_context_tokens=max_context_tokens,
+            max_tokens_cap=max(preset.max_tokens, DEFAULT_ADAPTIVE_MAX_TOKENS_CAP),
+        )
+
     return ResolvedRoute(
         mode="routed",
         decision=decision,
         prompt_version=prompt_version_override or preset.prompt_version,
-        edit_strategy=edit_strategy_override or preset.edit_strategy,
+        edit_strategy=edit_strategy_override or chosen_strategy,
         retrieval=retrieval_override or preset.retrieval,
         max_tokens=max_tokens_override if max_tokens_override is not None else preset.max_tokens,
     )

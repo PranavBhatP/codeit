@@ -15,6 +15,12 @@ DEFAULT_MAX_OBS_CHARS = 4_000
 DEFAULT_CHARS_PER_TOKEN = 3.5
 # Small fixed overhead per chat message for role/framing tokens.
 _PER_MESSAGE_OVERHEAD_TOKENS = 4
+# Watermarked epoch compaction thresholds (KV prefix-cache stability):
+# stay strictly append-only until high_water, then compact in one batch down to
+# low_water so subsequent turns get uninterrupted KV prefix cache hits instead of
+# mutating the front summary message on every turn.
+DEFAULT_HIGH_WATER_RATIO = 0.90
+DEFAULT_LOW_WATER_RATIO = 0.60
 
 
 def truncate_head_tail(
@@ -61,15 +67,21 @@ class ContextManager:
         *,
         max_context_tokens: int = 3_500,
         max_obs_chars: int = DEFAULT_MAX_OBS_CHARS,
+        high_water_ratio: float = DEFAULT_HIGH_WATER_RATIO,
+        low_water_ratio: float = DEFAULT_LOW_WATER_RATIO,
     ) -> None:
         self.system_prompt = system_prompt
         self.instruction = instruction
         self.max_context_tokens = max_context_tokens
         self.max_obs_chars = max_obs_chars
+        self.high_water_ratio = high_water_ratio
+        self.low_water_ratio = low_water_ratio
         self.chars_per_token = DEFAULT_CHARS_PER_TOKEN
         self.turns: list[TurnRecord] = []
         self.evicted_summaries: list[str] = []
         self._last_sent_chars: int = 0
+        self.compaction_epochs: int = 0
+        self.last_prefix_invalidated: bool = False
 
     def estimate_message_tokens(self, content: str) -> int:
         return _PER_MESSAGE_OVERHEAD_TOKENS + max(1, math.ceil(len(content) / self.chars_per_token))
@@ -125,21 +137,33 @@ class ContextManager:
     def build_messages(self) -> tuple[list[dict[str, str]], int, int, bool]:
         """Return (messages, estimated_tokens, evicted_now, context_exhausted).
 
-        Evicts the oldest non-pinned turns into the running summary until the window
-        fits `max_context_tokens`. Always keeps the most recent turn when possible so
-        the model can see its latest tool/verification result; if even that does not
-        fit, reports `context_exhausted=True`.
+        Uses watermarked epoch compaction to preserve KV prefix caching: stays
+        strictly append-only until `high_water_ratio * max_context_tokens`, then
+        evicts oldest turns in one batch down to `low_water_ratio * max_context_tokens`.
+        Always keeps the most recent turn when possible so the model sees its latest
+        tool/verification result; sets `last_prefix_invalidated=True` whenever a
+        compaction batch mutates the prefix.
         """
         evicted_now = 0
+        self.last_prefix_invalidated = False
         messages = self._assemble()
         est = self.estimate_tokens(messages)
 
-        while est > self.max_context_tokens and len(self.turns) > 1:
-            oldest = self.turns.pop(0)
-            self.evicted_summaries.append(oldest.summary)
-            evicted_now += 1
-            messages = self._assemble()
-            est = self.estimate_tokens(messages)
+        high_water = min(
+            self.max_context_tokens, int(self.max_context_tokens * self.high_water_ratio)
+        )
+        low_water = min(high_water, int(self.max_context_tokens * self.low_water_ratio))
+
+        if est > high_water and len(self.turns) > 1:
+            while est > low_water and len(self.turns) > 1:
+                oldest = self.turns.pop(0)
+                self.evicted_summaries.append(oldest.summary)
+                evicted_now += 1
+                messages = self._assemble()
+                est = self.estimate_tokens(messages)
+            if evicted_now > 0:
+                self.compaction_epochs += 1
+                self.last_prefix_invalidated = True
 
         context_exhausted = est > self.max_context_tokens
         self._last_sent_chars = sum(len(m["content"]) for m in messages)

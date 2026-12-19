@@ -25,8 +25,54 @@ def validate_python_syntax(rel_path: str, content: str) -> str | None:
     except SyntaxError as exc:
         lineno = f" (line {exc.lineno})" if exc.lineno is not None else ""
         msg = exc.msg or "invalid syntax"
-        return f"python syntax error in {rel_path}{lineno}: {msg}"
+        offending = ""
+        if exc.lineno is not None:
+            lines = content.splitlines()
+            if 1 <= exc.lineno <= len(lines):
+                offending = f" -> {lines[exc.lineno - 1]!r}"
+        return (
+            f"python syntax error in {rel_path}{lineno}: {msg}{offending} (file was not modified)"
+        )
     return None
+
+
+def _top_level_symbols(source: str, filename: str) -> set[str] | None:
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        return None
+    return {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+
+
+def validate_python_symbol_preservation(
+    rel_path: str,
+    existing: str,
+    content: str,
+) -> str | None:
+    """Reject whole_file rewrites that silently drop existing top-level classes/functions.
+
+    Small models often treat `whole_file` as a partial patch and emit only the function(s)
+    they changed, erasing untouched classes/helpers from the working copy. Once written,
+    subsequent `read_file` calls return the corrupted file and the model loses its reference.
+    """
+    if Path(rel_path).suffix != ".py":
+        return None
+    old_syms = _top_level_symbols(existing, rel_path)
+    new_syms = _top_level_symbols(content, rel_path)
+    if not old_syms or new_syms is None:
+        return None
+    dropped = sorted(old_syms - new_syms)
+    if not dropped:
+        return None
+    return (
+        f"whole_file rewrite dropped existing top-level symbol(s) {dropped} from {rel_path}; "
+        "emit the complete file including all untouched classes, functions, and imports "
+        "(file was not modified)"
+    )
 
 
 def snapshot_files(paths: list[Path]) -> dict[Path, bytes | None]:

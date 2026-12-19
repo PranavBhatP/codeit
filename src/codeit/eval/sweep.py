@@ -33,6 +33,7 @@ from codeit.harness.router import (
 from codeit.harness.trace import EvalOutcome, Header, read_trace
 from codeit.llm import Backend
 from codeit.tools import DEFAULT_RETRIEVAL_MODE, RetrievalMode
+from codeit.ui.events import EventSink, SweepProgress
 
 SweepAxis = Literal[
     "baseline",
@@ -150,9 +151,12 @@ def _run_points(
     tasks_dir: Path | None = None,
     task_ids: Sequence[str] | None = None,
     prompt_version: str | None = None,
+    stream: bool = True,
+    adaptive_max_tokens: bool = True,
     max_tokens: int | None = None,
     budget: BudgetConfig | None = None,
     resume: bool = False,
+    sink: EventSink | None = None,
 ) -> list[EvalResult]:
     sweep_dir.mkdir(parents=True, exist_ok=True)
     tasks = discover_tasks(tasks_dir, task_ids=task_ids)
@@ -162,8 +166,12 @@ def _run_points(
     backend_name = str(getattr(backend, "name", type(backend).__name__))
     model_name = str(getattr(backend, "model", ""))
     results: list[EvalResult] = []
+    total_runs = len(points) * len(tasks)
+    completed_runs = 0
+    passed_count = 0
+    failed_count = 0
 
-    for point in points:
+    for p_idx, point in enumerate(points, start=1):
         # Ensure `retries=6` isn't artificially starved by the default `max_steps=8`.
         effective_max_steps = max(base_budget.max_steps, point.max_edit_retries * 2)
         point_budget = base_budget.model_copy(
@@ -188,7 +196,34 @@ def _run_points(
                 task_id=task.id,
             )
             if key in done_keys:
+                completed_runs += 1
+                if sink is not None:
+                    sink.emit(
+                        SweepProgress(
+                            completed=completed_runs,
+                            total=total_runs,
+                            point_index=p_idx,
+                            total_points=len(points),
+                            point_label=point.label,
+                            task_id=task.id,
+                            passed_so_far=passed_count,
+                            failed_so_far=failed_count,
+                        )
+                    )
                 continue
+            if sink is not None:
+                sink.emit(
+                    SweepProgress(
+                        completed=completed_runs,
+                        total=total_runs,
+                        point_index=p_idx,
+                        total_points=len(points),
+                        point_label=point.label,
+                        task_id=task.id,
+                        passed_so_far=passed_count,
+                        failed_so_far=failed_count,
+                    )
+                )
             res = run_eval_task(
                 task,
                 backend=backend,
@@ -199,6 +234,8 @@ def _run_points(
                 retrieval=point.retrieval,
                 prompt_version=prompt_version,
                 constrain=point.constrain,
+                stream=stream,
+                adaptive_max_tokens=adaptive_max_tokens,
                 max_tokens=max_tokens,
                 max_steps=point_budget.max_steps,
                 budget=point_budget,
@@ -210,6 +247,26 @@ def _run_points(
             )
             results.append(res)
             done_keys.add(key)
+            completed_runs += 1
+            if res.passed:
+                passed_count += 1
+            else:
+                failed_count += 1
+            if sink is not None:
+                sink.emit(
+                    SweepProgress(
+                        completed=completed_runs,
+                        total=total_runs,
+                        point_index=p_idx,
+                        total_points=len(points),
+                        point_label=point.label,
+                        task_id=task.id,
+                        passed_so_far=passed_count,
+                        failed_so_far=failed_count,
+                        last_passed=res.passed,
+                        last_task_id=task.id,
+                    )
+                )
 
     return results
 
@@ -221,9 +278,12 @@ def run_ablation_sweep(
     tasks_dir: Path | None = None,
     task_ids: Sequence[str] | None = None,
     prompt_version: str | None = None,
+    stream: bool = True,
+    adaptive_max_tokens: bool = True,
     max_tokens: int | None = None,
     budget: BudgetConfig | None = None,
     resume: bool = False,
+    sink: EventSink | None = None,
 ) -> list[EvalResult]:
     """Run the 7-point OFAT harness ablation sweep for one backend/model."""
     return _run_points(
@@ -234,9 +294,12 @@ def run_ablation_sweep(
         tasks_dir=tasks_dir,
         task_ids=task_ids,
         prompt_version=prompt_version,
+        stream=stream,
+        adaptive_max_tokens=adaptive_max_tokens,
         max_tokens=max_tokens,
         budget=budget,
         resume=resume,
+        sink=sink,
     )
 
 
@@ -249,9 +312,12 @@ def run_model_sweep(
     mode: RunMode = DEFAULT_RUN_MODE,
     router_backend: RouterBackend = DEFAULT_ROUTER_BACKEND,
     prompt_version: str | None = None,
+    stream: bool = True,
+    adaptive_max_tokens: bool = True,
     max_tokens: int | None = None,
     budget: BudgetConfig | None = None,
     resume: bool = False,
+    sink: EventSink | None = None,
 ) -> list[EvalResult]:
     """Run the baseline (or routed) harness config for one backend/model into a shared sweep dir."""
     point = (
@@ -274,9 +340,12 @@ def run_model_sweep(
         tasks_dir=tasks_dir,
         task_ids=task_ids,
         prompt_version=prompt_version,
+        stream=stream,
+        adaptive_max_tokens=adaptive_max_tokens,
         max_tokens=max_tokens,
         budget=budget,
         resume=resume,
+        sink=sink,
     )
 
 
@@ -288,9 +357,12 @@ def run_router_sweep(
     task_ids: Sequence[str] | None = None,
     router_backend: RouterBackend = DEFAULT_ROUTER_BACKEND,
     prompt_version: str | None = None,
+    stream: bool = True,
+    adaptive_max_tokens: bool = True,
     max_tokens: int | None = None,
     budget: BudgetConfig | None = None,
     resume: bool = False,
+    sink: EventSink | None = None,
 ) -> list[EvalResult]:
     """Compare `--mode direct` (baseline) vs. `--mode routed` on the same backend/model."""
     points = [
@@ -312,7 +384,10 @@ def run_router_sweep(
         tasks_dir=tasks_dir,
         task_ids=task_ids,
         prompt_version=prompt_version,
+        stream=stream,
+        adaptive_max_tokens=adaptive_max_tokens,
         max_tokens=max_tokens,
         budget=budget,
         resume=resume,
+        sink=sink,
     )

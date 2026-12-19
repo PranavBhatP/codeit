@@ -31,6 +31,7 @@ from codeit.harness.router import (
 from codeit.harness.trace import EvalOutcome, append_eval_outcome
 from codeit.llm import Backend
 from codeit.tools import RetrievalMode
+from codeit.ui.events import EventSink, SweepProgress
 
 DEFAULT_TASKS_DIR = Path(__file__).parent / "tasks"
 
@@ -135,6 +136,9 @@ def run_eval_task(
     retrieval: RetrievalMode | None = None,
     prompt_version: str | None = None,
     constrain: bool = True,
+    stream: bool = True,
+    adaptive_max_tokens: bool = True,
+    auto_context_limit: bool = False,
     max_tokens: int | None = None,
     max_steps: int = DEFAULT_MAX_STEPS,
     budget: BudgetConfig | None = None,
@@ -163,6 +167,9 @@ def run_eval_task(
             verify_argv=task.verify_argv if enable_verify_loop else None,
             prompt_version=prompt_version,
             constrain=constrain,
+            stream=stream,
+            adaptive_max_tokens=adaptive_max_tokens,
+            auto_context_limit=auto_context_limit,
             max_tokens=max_tokens,
             max_steps=max_steps,
             budget=budget,
@@ -205,15 +212,36 @@ def run_eval(
     retrieval: RetrievalMode | None = None,
     prompt_version: str | None = None,
     constrain: bool = True,
+    stream: bool = True,
+    adaptive_max_tokens: bool = True,
+    auto_context_limit: bool = False,
     max_tokens: int | None = None,
     max_steps: int = DEFAULT_MAX_STEPS,
     budget: BudgetConfig | None = None,
     enable_verify_loop: bool = True,
     config_extra: dict[str, Any] | None = None,
+    sink: EventSink | None = None,
 ) -> list[EvalResult]:
     tasks = discover_tasks(tasks_dir, task_ids=task_ids)
-    return [
-        run_eval_task(
+    results: list[EvalResult] = []
+    passed_count = 0
+    failed_count = 0
+    total = len(tasks)
+    for idx, task in enumerate(tasks):
+        if sink is not None:
+            sink.emit(
+                SweepProgress(
+                    completed=idx,
+                    total=total,
+                    point_index=1,
+                    total_points=1,
+                    point_label=mode,
+                    task_id=task.id,
+                    passed_so_far=passed_count,
+                    failed_so_far=failed_count,
+                )
+            )
+        res = run_eval_task(
             task,
             backend=backend,
             trace_dir=trace_dir,
@@ -223,11 +251,33 @@ def run_eval(
             retrieval=retrieval,
             prompt_version=prompt_version,
             constrain=constrain,
+            stream=stream,
+            adaptive_max_tokens=adaptive_max_tokens,
+            auto_context_limit=auto_context_limit,
             max_tokens=max_tokens,
             max_steps=max_steps,
             budget=budget,
             enable_verify_loop=enable_verify_loop,
             config_extra=config_extra,
         )
-        for task in tasks
-    ]
+        results.append(res)
+        if res.passed:
+            passed_count += 1
+        else:
+            failed_count += 1
+        if sink is not None:
+            sink.emit(
+                SweepProgress(
+                    completed=idx + 1,
+                    total=total,
+                    point_index=1,
+                    total_points=1,
+                    point_label=mode,
+                    task_id=task.id,
+                    passed_so_far=passed_count,
+                    failed_so_far=failed_count,
+                    last_passed=res.passed,
+                    last_task_id=task.id,
+                )
+            )
+    return results

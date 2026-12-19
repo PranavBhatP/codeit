@@ -18,6 +18,11 @@ class Completion(BaseModel):
     completion_tokens: int | None = None
     wall_time_s: float
     tokens_per_sec: float | None = None
+    # Phase 7: split prefill (TTFT) vs. pure decode throughput and prefix cache hits.
+    ttft_s: float | None = None
+    decode_tok_s: float | None = None
+    cached_tokens: int | None = None
+    streamed: bool = False
     error: str | None = None
     model: str | None = None
     # Echoed so the loop can label parse_path without re-deriving intent.

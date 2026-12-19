@@ -3,9 +3,13 @@ import shlex
 from collections.abc import Sequence
 from pathlib import Path
 
+from rich.console import Console
+
 from codeit import __version__
 from codeit.eval import (
+    ablation_sweep_points,
     default_sweep_dir,
+    discover_tasks,
     format_report,
     format_sweep_report,
     run_ablation_sweep,
@@ -17,7 +21,6 @@ from codeit.harness.budget import (
     DEFAULT_MAX_CONTEXT_TOKENS,
     DEFAULT_MAX_EDIT_RETRIES,
     DEFAULT_MAX_STEPS,
-    DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_MAX_WALL_TIME_S,
     BudgetConfig,
 )
@@ -31,6 +34,7 @@ from codeit.llm import (
     OllamaBackend,
     VllmBackend,
 )
+from codeit.ui import RichEvalUI, RichLoopUI
 
 _EDIT_STRATEGIES = ("search_replace", "udiff", "whole_file")
 _RETRIEVAL_MODES = ("tree_sitter", "grep")
@@ -38,7 +42,13 @@ _RUN_MODES = ("direct", "routed")
 _ROUTER_BACKENDS = ("heuristic", "llm")
 
 
-def _add_backend_args(parser: argparse.ArgumentParser, *, allow_stub: bool) -> None:
+def _add_backend_args(
+    parser: argparse.ArgumentParser,
+    *,
+    allow_stub: bool,
+    default_mode: str = DEFAULT_RUN_MODE,
+    auto_context_default: bool = False,
+) -> None:
     choices = ("stub", "ollama", "vllm") if allow_stub else ("ollama", "vllm")
     parser.add_argument("--trace-dir", type=Path, default=Path("traces"))
     parser.add_argument(
@@ -52,11 +62,12 @@ def _add_backend_args(parser: argparse.ArgumentParser, *, allow_stub: bool) -> N
     parser.add_argument(
         "--mode",
         choices=_RUN_MODES,
-        default=DEFAULT_RUN_MODE,
+        default=default_mode,
         help=(
-            "execution mode: 'direct' uses the general-purpose system prompt and explicit "
-            "defaults; 'routed' classifies the task once before Turn 0 and picks a "
-            "specialist prompt + preset (explicit CLI flags still override the preset)"
+            f"execution mode (default: {default_mode}): 'direct' uses the general-purpose "
+            "system prompt and explicit defaults; 'routed' classifies the task once before "
+            "Turn 0 and picks a specialist prompt + context-aware edit strategy "
+            "(explicit CLI flags always override)"
         ),
     )
     parser.add_argument(
@@ -82,6 +93,21 @@ def _add_backend_args(parser: argparse.ArgumentParser, *, allow_stub: bool) -> N
         action="store_true",
         help="do not send a JSON schema (fallback parser still runs)",
     )
+    parser.add_argument(
+        "--no-stream",
+        action="store_true",
+        help="disable SSE streaming (turns off split TTFT/decode telemetry)",
+    )
+    parser.add_argument(
+        "--no-adaptive-max-tokens",
+        action="store_true",
+        help="disable dynamic max_tokens scaling for whole_file edits",
+    )
+    parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="disable Rich terminal UI and print plain pipe-friendly output / raw Markdown",
+    )
     parser.add_argument("--prompt-version", default=None)
     parser.add_argument(
         "--max-tokens",
@@ -91,9 +117,29 @@ def _add_backend_args(parser: argparse.ArgumentParser, *, allow_stub: bool) -> N
     )
     parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
     parser.add_argument("--max-edit-retries", type=int, default=DEFAULT_MAX_EDIT_RETRIES)
-    parser.add_argument("--max-total-tokens", type=int, default=DEFAULT_MAX_TOTAL_TOKENS)
+    parser.add_argument(
+        "--max-total-tokens",
+        type=int,
+        default=None,
+        help=(
+            "hard cumulative token cap across all turns "
+            "(default: max_steps * 0.75 * max_context_tokens)"
+        ),
+    )
     parser.add_argument("--max-wall-time", type=float, default=DEFAULT_MAX_WALL_TIME_S)
-    parser.add_argument("--max-context-tokens", type=int, default=DEFAULT_MAX_CONTEXT_TOKENS)
+    parser.add_argument(
+        "--max-context-tokens",
+        type=int,
+        default=None if auto_context_default else DEFAULT_MAX_CONTEXT_TOKENS,
+        help=(
+            "per-turn context window cap "
+            + (
+                "(default: auto-probed from server, falling back to 3500)"
+                if auto_context_default
+                else f"(default: {DEFAULT_MAX_CONTEXT_TOKENS})"
+            )
+        ),
+    )
 
 
 def _budget_from_args(args: argparse.Namespace) -> BudgetConfig:
@@ -102,7 +148,7 @@ def _budget_from_args(args: argparse.Namespace) -> BudgetConfig:
         max_edit_retries=args.max_edit_retries,
         max_total_tokens=args.max_total_tokens,
         max_wall_time_s=args.max_wall_time,
-        max_context_tokens=args.max_context_tokens,
+        max_context_tokens=args.max_context_tokens or DEFAULT_MAX_CONTEXT_TOKENS,
     )
 
 
@@ -127,10 +173,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help='verification command run after edits, e.g. --verify "pytest -q"',
     )
-    _add_backend_args(edit, allow_stub=True)
+    edit.add_argument(
+        "--verify-on",
+        choices=("done", "edit"),
+        default="done",
+        help=(
+            "when to run --verify: 'done' (default: verify once edits are complete and model "
+            "emits done) or 'edit' (verify eagerly after every edit_file)"
+        ),
+    )
+    _add_backend_args(edit, allow_stub=True, default_mode="routed", auto_context_default=True)
 
     ev = sub.add_parser("eval", help="run the benchmark suite and print a trace-backed report")
-    _add_backend_args(ev, allow_stub=False)
+    _add_backend_args(ev, allow_stub=False, default_mode="direct", auto_context_default=False)
+    ev.add_argument(
+        "--auto-context",
+        action="store_true",
+        help="probe server runtime context length instead of using fixed --max-context-tokens",
+    )
     ev.add_argument(
         "--tasks-dir",
         type=Path,
@@ -193,6 +253,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         backend = _make_backend(args)
         verify_argv = shlex.split(args.verify) if args.verify else None
+        console = Console()
+        use_rich = (not args.plain) and console.is_terminal
+        sink = RichLoopUI(console=console) if use_rich else None
         try:
             path = run_model_loop(
                 args.instruction,
@@ -204,36 +267,49 @@ def main(argv: Sequence[str] | None = None) -> int:
                 edit_strategy=args.edit_strategy,
                 retrieval=args.retrieval,
                 verify_argv=verify_argv,
+                verify_on=args.verify_on,
                 prompt_version=args.prompt_version,
                 constrain=not args.no_constrain,
+                stream=not args.no_stream,
+                adaptive_max_tokens=not args.no_adaptive_max_tokens,
+                auto_context_limit=(args.max_context_tokens is None),
+                sink=sink,
                 max_tokens=args.max_tokens,
                 max_steps=args.max_steps,
                 budget=_budget_from_args(args),
             )
         finally:
             backend.close()
-        print(path)
+        if not use_rich:
+            print(path)
     elif args.command == "eval":
+        eval_ui = RichEvalUI(plain=args.plain)
         if args.report_from is not None:
-            print(format_sweep_report(args.report_from))
+            eval_ui.print_report(format_sweep_report(args.report_from))
             return 0
         task_ids = [t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else None
+        task_count = len(discover_tasks(args.tasks_dir, task_ids=task_ids))
         backend = _make_backend(args)
         try:
             if args.sweep is not None:
                 sweep_dir = args.sweep_dir or default_sweep_dir(args.trace_dir, args.sweep)
                 if args.sweep == "ablation":
+                    eval_ui.start(len(ablation_sweep_points()) * task_count, "Ablation sweep")
                     run_ablation_sweep(
                         backend=backend,
                         sweep_dir=sweep_dir,
                         tasks_dir=args.tasks_dir,
                         task_ids=task_ids,
                         prompt_version=args.prompt_version,
+                        stream=not args.no_stream,
+                        adaptive_max_tokens=not args.no_adaptive_max_tokens,
                         max_tokens=args.max_tokens,
                         budget=_budget_from_args(args),
                         resume=args.resume,
+                        sink=eval_ui,
                     )
                 elif args.sweep == "router":
+                    eval_ui.start(2 * task_count, "Router sweep")
                     run_router_sweep(
                         backend=backend,
                         sweep_dir=sweep_dir,
@@ -241,11 +317,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         task_ids=task_ids,
                         router_backend=args.router_backend,
                         prompt_version=args.prompt_version,
+                        stream=not args.no_stream,
+                        adaptive_max_tokens=not args.no_adaptive_max_tokens,
                         max_tokens=args.max_tokens,
                         budget=_budget_from_args(args),
                         resume=args.resume,
+                        sink=eval_ui,
                     )
                 else:
+                    eval_ui.start(task_count, "Model sweep")
                     run_model_sweep(
                         backend=backend,
                         sweep_dir=sweep_dir,
@@ -254,13 +334,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                         mode=args.mode,
                         router_backend=args.router_backend,
                         prompt_version=args.prompt_version,
+                        stream=not args.no_stream,
+                        adaptive_max_tokens=not args.no_adaptive_max_tokens,
                         max_tokens=args.max_tokens,
                         budget=_budget_from_args(args),
                         resume=args.resume,
+                        sink=eval_ui,
                     )
-                print(format_sweep_report(sweep_dir))
+                eval_ui.print_report(format_sweep_report(sweep_dir))
                 return 0
 
+            eval_ui.start(task_count, "Evaluating")
             results = run_eval(
                 backend=backend,
                 trace_dir=args.trace_dir,
@@ -272,13 +356,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 retrieval=args.retrieval,
                 prompt_version=args.prompt_version,
                 constrain=not args.no_constrain,
+                stream=not args.no_stream,
+                adaptive_max_tokens=not args.no_adaptive_max_tokens,
+                auto_context_limit=args.auto_context,
                 max_tokens=args.max_tokens,
                 max_steps=args.max_steps,
                 budget=_budget_from_args(args),
+                sink=eval_ui,
             )
         finally:
+            eval_ui.stop()
             backend.close()
-        print(format_report(results))
+        eval_ui.print_report(format_report(results))
     else:
         parser.print_help()
     return 0

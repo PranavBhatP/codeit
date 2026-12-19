@@ -59,9 +59,14 @@ class Workspace:
         proc = self._git("rev-parse", "--short", "HEAD")
         return proc.stdout.strip() if proc.returncode == 0 else None
 
-    def diff(self) -> str:
-        proc = self._git("diff")
+    def diff(self, path: str | None = None) -> str:
+        args = ["diff", "--", path] if path else ["diff"]
+        proc = self._git(*args)
         return proc.stdout if proc.returncode == 0 else ""
+
+    def diff_stat(self) -> str:
+        proc = self._git("diff", "--stat")
+        return proc.stdout.strip() if proc.returncode == 0 else ""
 
     def revert(self) -> None:
         """Restore tracked files and remove untracked files created during a failed edit."""
