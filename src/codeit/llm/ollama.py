@@ -51,31 +51,50 @@ class OllamaBackend(OpenAICompatBackend):
             },
         }
 
-    def probe_context_length(self, *, timeout_s: float = 2.0) -> tuple[int, str] | None:
+    def _read_ps_context(self, *, timeout_s: float) -> tuple[int | None, bool]:
+        """Return `(context_length_or_none, ps_endpoint_reachable)` from `GET /api/ps`."""
+        client = self._get_client()
+        try:
+            resp = client.get(f"{self.base_url}/api/ps", timeout=timeout_s)
+            if resp.status_code != 200:
+                return None, False
+            models = resp.json().get("models") or []
+            for item in models:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or item.get("model") or "")
+                ctx = item.get("context_length")
+                if _ollama_model_matches(name, self.model) and isinstance(ctx, int) and ctx > 0:
+                    return ctx, True
+            return None, True
+        except Exception:
+            return None, False
+
+    def probe_context_length(
+        self,
+        *,
+        timeout_s: float = 2.0,
+        allow_warmup: bool = False,
+        warmup_timeout_s: float = 60.0,
+    ) -> tuple[int, str] | None:
         """Probe Ollama's *runtime* allocated context window (never the training max).
 
         Why we ignore `model_info["*.context_length"]`: Ollama reports the model's
         theoretical training context (e.g. 32768) in `model_info`, while allocating
-        only `num_ctx=4096` by default. Trusting 32768 would silently truncate prompts
-        or spill layers to CPU RAM on 6GB VRAM. Instead we read:
-          1. Live loaded `context_length` from `GET /api/ps`, or
-          2. Explicit Modelfile `num_ctx` in `POST /api/show` `parameters`.
+        only `OLLAMA_CONTEXT_LENGTH` (default 4096) at load time. Trusting 32768 would
+        silently truncate prompts or spill layers to CPU RAM on 6GB VRAM. Instead we read:
+          1. Live loaded `context_length` from `GET /api/ps`,
+          2. Explicit Modelfile `num_ctx` in `POST /api/show` `parameters`, or
+          3. On a cold start (`allow_warmup=True` and `/api/ps` reachable with model not
+             yet loaded), trigger Ollama's official zero-token preload (`POST /api/generate`
+             with empty prompt) and re-read `GET /api/ps` so Turn 0 gets the real runtime
+             context immediately (zero net wall-time cost vs. loading during Step 0 TTFT).
         """
-        client = self._get_client()
-        try:
-            resp = client.get(f"{self.base_url}/api/ps", timeout=timeout_s)
-            if resp.status_code == 200:
-                models = resp.json().get("models") or []
-                for item in models:
-                    if not isinstance(item, dict):
-                        continue
-                    name = str(item.get("name") or item.get("model") or "")
-                    ctx = item.get("context_length")
-                    if _ollama_model_matches(name, self.model) and isinstance(ctx, int) and ctx > 0:
-                        return ctx, "ollama_ps"
-        except Exception:
-            pass
+        ctx, ps_reachable = self._read_ps_context(timeout_s=timeout_s)
+        if ctx is not None:
+            return ctx, "ollama_ps"
 
+        client = self._get_client()
         try:
             resp = client.post(
                 f"{self.base_url}/api/show",
@@ -87,10 +106,24 @@ class OllamaBackend(OpenAICompatBackend):
                 if isinstance(params, str):
                     match = _NUM_CTX_RE.search(params)
                     if match:
-                        ctx = int(match.group(1))
-                        if ctx > 0:
-                            return ctx, "ollama_show"
+                        show_ctx = int(match.group(1))
+                        if show_ctx > 0:
+                            return show_ctx, "ollama_show"
         except Exception:
             pass
+
+        if allow_warmup and ps_reachable:
+            try:
+                warm = client.post(
+                    f"{self.base_url}/api/generate",
+                    json={"model": self.model, "prompt": "", "stream": False},
+                    timeout=warmup_timeout_s,
+                )
+                if warm.status_code == 200:
+                    warm_ctx, _ = self._read_ps_context(timeout_s=timeout_s)
+                    if warm_ctx is not None:
+                        return warm_ctx, "ollama_ps"
+            except Exception:
+                pass
 
         return None

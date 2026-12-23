@@ -87,6 +87,10 @@ WholeFileAction = Annotated[
     ReadFile | Search | EditFileWholeFile | RunCommand | Done,
     Field(discriminator="action"),
 ]
+ReadOnlyAction = Annotated[
+    ReadFile | Search | Done,
+    Field(discriminator="action"),
+]
 
 Action = (
     ReadFile
@@ -103,9 +107,16 @@ _ADAPTERS: dict[EditStrategyName, TypeAdapter[Any]] = {
     "udiff": TypeAdapter(UdiffAction),
     "whole_file": TypeAdapter(WholeFileAction),
 }
+_READ_ONLY_ADAPTER: TypeAdapter[Any] = TypeAdapter(ReadOnlyAction)
 
 
-def _get_adapter(edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY) -> TypeAdapter[Any]:
+def _get_adapter(
+    edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+    *,
+    read_only: bool = False,
+) -> TypeAdapter[Any]:
+    if read_only:
+        return _READ_ONLY_ADAPTER
     try:
         return _ADAPTERS[edit_strategy]
     except KeyError as exc:
@@ -116,9 +127,10 @@ def parse_action_strict(
     data: str | dict[str, Any],
     *,
     edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+    read_only: bool = False,
 ) -> Action:
     """Validate a JSON string or dict as exactly one Action. Raises ValidationError."""
-    adapter = _get_adapter(edit_strategy)
+    adapter = _get_adapter(edit_strategy, read_only=read_only)
     if isinstance(data, str):
         return adapter.validate_json(data)
     return adapter.validate_python(data)
@@ -126,6 +138,8 @@ def parse_action_strict(
 
 def action_json_schema(
     edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+    *,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """JSON Schema for constrained decoding. Same shape both backends receive."""
-    return _get_adapter(edit_strategy).json_schema()
+    return _get_adapter(edit_strategy, read_only=read_only).json_schema()

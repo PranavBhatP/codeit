@@ -56,6 +56,7 @@ def resolve_context_limit(
     *,
     explicit_limit: int | None = None,
     auto_probe: bool = False,
+    allow_warmup: bool = False,
     completion_reserve: int = 1_024,
     default_limit: int = DEFAULT_MAX_CONTEXT_TOKENS,
     cap: int = DEFAULT_AUTO_CONTEXT_CAP,
@@ -66,6 +67,8 @@ def resolve_context_limit(
       1. Explicit caller/CLI override (`source="cli"`).
       2. When `auto_probe=True`, query `backend.probe_context_length()` and subtract
          completion headroom (`source="vllm_models" | "ollama_ps" | "ollama_show"`).
+         When `allow_warmup=True`, Ollama cold starts trigger a zero-token preload so
+         `/api/ps` reports the true server-allocated context right on Turn 0.
       3. Safe 6GB VRAM fallback (`default_limit`, `source="default"`).
     """
     if explicit_limit is not None:
@@ -75,7 +78,10 @@ def resolve_context_limit(
 
     probe = getattr(backend, "probe_context_length", None)
     if callable(probe):
-        result = probe()
+        try:
+            result = probe(allow_warmup=allow_warmup) if allow_warmup else probe()
+        except TypeError:
+            result = probe()
         if isinstance(result, tuple) and len(result) == 2:
             server_ctx, source = result
             if isinstance(server_ctx, int) and server_ctx > 0:

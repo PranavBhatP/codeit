@@ -27,6 +27,7 @@ from codeit.harness.budget import (
 )
 from codeit.harness.loop import run_model_loop, run_stub_loop
 from codeit.harness.router import DEFAULT_ROUTER_BACKEND, DEFAULT_RUN_MODE
+from codeit.harness.session import DEFAULT_SESSIONS_DIR
 from codeit.llm import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
@@ -179,6 +180,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"directory for interactive traces (default: {DEFAULT_INTERACTIVE_TRACE_DIR})",
     )
     chat.add_argument(
+        "--sessions-dir",
+        type=Path,
+        default=None,
+        help=f"directory for saved chat sessions (default: {DEFAULT_SESSIONS_DIR})",
+    )
+    chat.add_argument(
+        "--resume",
+        action="store_true",
+        help="resume the most recent saved chat session for --repo",
+    )
+    chat.add_argument(
         "--backend",
         choices=("ollama", "vllm"),
         default=None,
@@ -283,6 +295,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_interactive_session(
             repo_dir=args.repo,
             trace_dir=args.trace_dir,
+            sessions_dir=args.sessions_dir,
+            resume=args.resume,
             backend=args.backend,
             model=args.model,
             base_url=args.base_url,

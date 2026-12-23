@@ -77,6 +77,17 @@ from codeit.ui.events import (
 PROMPT_VERSION = "system_v1"
 PHASE2_PROMPT_VERSION = "system_v2"
 PHASE3_PROMPT_VERSION = "system_v3"
+ASK_PROMPT_VERSION = "ask_v1"
+ASK_ANSWER_PROMPT_VERSION = "ask_answer_v1"
+
+# Cap malformed/truncated completions fed back into ContextManager so a single
+# greedy repetition loop can never poison subsequent turns or blow context.
+_FAILED_PARSE_CONTENT_MAX_CHARS = 160
+# Mild sampling for Stage-2 unconstrained `/ask` Markdown synthesis and recovery
+# turns after parse/loop glitches (normal Stage-1 & edit turns stay deterministic at 0.0).
+_ASK_ANSWER_TEMPERATURE = 0.2
+_RECOVERY_TEMPERATURE = 0.25
+_RECOVERY_FREQUENCY_PENALTY = 0.25
 
 # Blanket default is `done`: run verification once the model finishes all edits
 # (multi-file or multi-hunk) and emits `done`, avoiding premature failures between edits.
@@ -260,6 +271,7 @@ def run_model_loop(
     revert_on_failure: bool = True,
     checkpoint: WorkspaceCheckpoint | None = None,
     session_context: str | None = None,
+    read_only: bool = False,
     config_extra: dict[str, Any] | None = None,
 ) -> Path:
     """Run the model loop and return the path of its JSONL trace.
@@ -281,6 +293,7 @@ def run_model_loop(
             backend,
             explicit_limit=None,
             auto_probe=True,
+            allow_warmup=True,
             completion_reserve=max(max_tokens or 512, 1_024),
             default_limit=budget_cfg.max_context_tokens,
         )
@@ -288,10 +301,15 @@ def run_model_loop(
     else:
         ctx_source = "default"
 
-    # Never invoke an LLM router if the instruction is blank or workspace is absent
-    # (Phase 1 single-turn mode) — also preserves KV prefix stability by routing once
-    # upfront before Turn 0.
-    effective_mode: RunMode = mode if (workspace is not None and has_instruction) else "direct"
+    # Never invoke an LLM router if the instruction is blank, workspace is absent
+    # (Phase 1 single-turn mode), or explicit read-only `/ask` mode was forced —
+    # also preserves KV prefix stability by routing once upfront before Turn 0.
+    effective_mode: RunMode = (
+        mode if (workspace is not None and has_instruction and not read_only) else "direct"
+    )
+    effective_prompt_override = (
+        (prompt_version or ASK_PROMPT_VERSION) if read_only else prompt_version
+    )
     resolved = resolve_route(
         instruction,
         mode=effective_mode,
@@ -303,12 +321,21 @@ def run_model_loop(
         default_prompt_version=PHASE3_PROMPT_VERSION if workspace is not None else PROMPT_VERSION,
         default_edit_strategy=DEFAULT_EDIT_STRATEGY,
         default_retrieval=DEFAULT_RETRIEVAL_MODE,
-        default_max_tokens=512,
-        prompt_version_override=prompt_version,
+        default_max_tokens=768 if read_only else 512,
+        prompt_version_override=effective_prompt_override,
         edit_strategy_override=edit_strategy,
         retrieval_override=retrieval,
         max_tokens_override=max_tokens,
     )
+
+    # Activate the read-only two-stage pipeline either when forced explicitly (`/ask`)
+    # OR when the router confidently classified the prompt into the `ask` profile.
+    read_only = read_only or resolved.read_only
+    if read_only:
+        verify_argv = None
+        require_clean = False
+        revert_on_failure = False
+        checkpoint = None
 
     active_strategy = resolved.edit_strategy
     active_retrieval = resolved.retrieval
@@ -319,6 +346,7 @@ def run_model_loop(
     # single-file default; only apply the floor when the caller did not pin a custom max_steps.
     if (
         workspace is not None
+        and not read_only
         and resolved.min_steps is not None
         and budget_cfg.max_steps == DEFAULT_MAX_STEPS
         and resolved.min_steps > budget_cfg.max_steps
@@ -332,7 +360,11 @@ def run_model_loop(
         strategy = WholeFileStrategy(allow_symbol_removal=allow_removal)
     else:
         strategy = get_edit_strategy(active_strategy)
-    schema = action_json_schema(edit_strategy=active_strategy) if constrain else None
+    schema = (
+        action_json_schema(edit_strategy=active_strategy, read_only=read_only)
+        if constrain
+        else None
+    )
 
     config: dict[str, Any] = {
         "instruction": instruction,
@@ -359,6 +391,8 @@ def run_model_loop(
         "max_context_tokens": budget_cfg.max_context_tokens,
         "context_limit_source": ctx_source,
     }
+    if read_only:
+        config["read_only"] = True
     if verify_argv:
         config["verify_argv"] = verify_argv
         config["verify_mode"] = verify_on
@@ -404,6 +438,7 @@ def run_model_loop(
                 max_edit_retries=budget_cfg.max_edit_retries,
                 max_context_tokens=budget_cfg.max_context_tokens,
                 context_limit_source=ctx_source,
+                read_only=read_only,
             )
         )
 
@@ -504,6 +539,7 @@ def run_model_loop(
                 completion.text or "",
                 schema_constrained=completion.schema_constrained,
                 edit_strategy=active_strategy,
+                read_only=read_only,
             )
             trace.log_step(
                 prompt_tokens=completion.prompt_tokens,
@@ -561,6 +597,133 @@ def run_model_loop(
         final_error: str | None = None
         ttft_samples: list[float] = []
         decode_samples: list[float] = []
+        recovery_next_turn = False
+        gathered_read_evidence = False
+
+        def _synthesize_ask_answer() -> bool:
+            """Stage 2 of `/ask`: unconstrained Markdown answer on the same KV prefix."""
+            nonlocal succeeded, final_status, final_error
+            ans_messages, ans_est, ans_evicted, ans_exhausted = ctx.build_messages()
+            ans_prefix_inv = ctx.last_prefix_invalidated
+            if ans_exhausted:
+                final_status = "context_exhausted"
+                final_error = (
+                    f"context ~{ans_est} tokens exceeds "
+                    f"max_context_tokens={budget_cfg.max_context_tokens}"
+                )
+                trace.finish("context_exhausted", final_error, failure_category="context_exhausted")
+                return False
+
+            answer_prompt = load_prompt(ASK_ANSWER_PROMPT_VERSION)
+            ans_messages = [*ans_messages, {"role": "user", "content": answer_prompt}]
+            ans_step_idx = tracker.steps_used
+            if sink is not None:
+                sink.emit(
+                    StepStarted(
+                        step=ans_step_idx,
+                        max_steps=max(budget_cfg.max_steps, ans_step_idx + 1),
+                        est_context_tokens=ans_est,
+                        max_context_tokens=budget_cfg.max_context_tokens,
+                        prefix_invalidated=ans_prefix_inv,
+                        evicted_steps=ans_evicted,
+                        is_answer=True,
+                    )
+                )
+
+            def _emit_ans_delta(delta: str, _step: int = ans_step_idx) -> None:
+                if on_token is not None:
+                    on_token(delta)
+                if sink is not None:
+                    sink.emit(TokenDelta(step=_step, delta=delta))
+
+            ans_max_tokens = max(active_max_tokens, 768)
+            ans_comp = backend.complete(
+                ans_messages,
+                schema=None,
+                temperature=max(temperature, _ASK_ANSWER_TEMPERATURE),
+                max_tokens=ans_max_tokens,
+                stream=stream,
+                on_token=_emit_ans_delta if (on_token is not None or sink is not None) else None,
+            )
+            tracker.record_step(ans_comp.prompt_tokens, ans_comp.completion_tokens)
+            if ans_comp.ttft_s is not None:
+                ttft_samples.append(ans_comp.ttft_s)
+            if ans_comp.decode_tok_s is not None:
+                decode_samples.append(ans_comp.decode_tok_s)
+
+            if not ans_comp.ok:
+                final_status, final_error = "error", ans_comp.error
+                trace.log_step(
+                    prompt_tokens=ans_comp.prompt_tokens,
+                    raw_completion=ans_comp.text,
+                    parsed_action=None,
+                    tool_result=None,
+                    wall_time_s=ans_comp.wall_time_s,
+                    completion_tokens=ans_comp.completion_tokens,
+                    tokens_per_sec=ans_comp.tokens_per_sec,
+                    ttft_s=ans_comp.ttft_s,
+                    decode_tok_s=ans_comp.decode_tok_s,
+                    cached_tokens=ans_comp.cached_tokens,
+                    prefix_invalidated=ans_prefix_inv,
+                    turn_max_tokens=ans_max_tokens,
+                    parse_path="failed",
+                    context_tokens_est=ans_est,
+                    evicted_steps=ans_evicted,
+                )
+                trace.finish("error", ans_comp.error, failure_category="runtime_error")
+                return False
+
+            answer_text = (ans_comp.text or "").strip()
+            ans_action = {"action": "done", "summary": answer_text}
+            ans_tool_res = ToolResult(ok=True, output=answer_text or "done")
+            trace.log_step(
+                prompt_tokens=ans_comp.prompt_tokens,
+                raw_completion=ans_comp.text,
+                parsed_action=ans_action,
+                tool_result=ans_tool_res,
+                wall_time_s=ans_comp.wall_time_s,
+                completion_tokens=ans_comp.completion_tokens,
+                tokens_per_sec=ans_comp.tokens_per_sec,
+                ttft_s=ans_comp.ttft_s,
+                decode_tok_s=ans_comp.decode_tok_s,
+                cached_tokens=ans_comp.cached_tokens,
+                prefix_invalidated=ans_prefix_inv,
+                turn_max_tokens=ans_max_tokens,
+                parse_path="unconstrained",
+                context_tokens_est=ans_est,
+                evicted_steps=ans_evicted,
+            )
+            if sink is not None:
+                sink.emit(
+                    StepCompleted(
+                        step=ans_step_idx,
+                        action_name="done",
+                        action_summary="(synthesized answer)",
+                        thought=None,
+                        tool_ok=True,
+                        tool_output=answer_text,
+                        diff_text=None,
+                        verify_ok=None,
+                        verify_output=None,
+                        guard_event=None,
+                        guard_reason=None,
+                        ttft_s=ans_comp.ttft_s,
+                        decode_tok_s=ans_comp.decode_tok_s,
+                        tokens_per_sec=ans_comp.tokens_per_sec,
+                        wall_time_s=ans_comp.wall_time_s,
+                        steps_used=tracker.steps_used,
+                        max_steps=max(budget_cfg.max_steps, tracker.steps_used),
+                        retries_used=tracker.edit_retries_used,
+                        max_retries=budget_cfg.max_edit_retries,
+                        context_tokens_est=ans_est,
+                        max_context_tokens=budget_cfg.max_context_tokens,
+                        is_answer=True,
+                    )
+                )
+            succeeded = True
+            final_status, final_error = "ok", None
+            trace.finish("ok")
+            return True
 
         # Run-level rollback guarantee: if the loop terminates in any non-"ok" state
         # (budget/context exhaustion, loop guard halt, backend error, or exception),
@@ -569,6 +732,15 @@ def run_model_loop(
             while True:
                 exhausted = tracker.exhausted_reason()
                 if exhausted is not None:
+                    # In read-only `/ask` mode, if Stage 1 already inspected files before
+                    # reaching max_steps, synthesize the final answer from what was read.
+                    if (
+                        read_only
+                        and gathered_read_evidence
+                        and exhausted.startswith("reached max_steps")
+                    ):
+                        _synthesize_ask_answer()
+                        return trace.path
                     # Under deferred verification (`verify_mode="done"`), if the model finished
                     # its final edit on the last allowed step without a turn left to emit `done`,
                     # run one authoritative verification before reverting a potentially passing fix.
@@ -647,15 +819,44 @@ def run_model_loop(
                     last_read_tokens=max_read_tokens,
                     adaptive=adaptive_max_tokens,
                 )
+                if recovery_next_turn:
+                    turn_temperature = max(temperature, _RECOVERY_TEMPERATURE)
+                    turn_freq_penalty: float | None = _RECOVERY_FREQUENCY_PENALTY
+                    recovery_next_turn = False
+                else:
+                    turn_temperature = temperature
+                    turn_freq_penalty = None
                 completion = backend.complete(
                     messages,
                     schema=schema,
-                    temperature=temperature,
+                    temperature=turn_temperature,
+                    frequency_penalty=turn_freq_penalty,
                     max_tokens=turn_max_tokens,
                     stream=stream,
                     on_token=_emit_delta if (on_token is not None or sink is not None) else None,
                 )
                 ctx.calibrate(completion.prompt_tokens)
+                # Fallback cold-start refresh: if Turn 0 ran with default 3500 (e.g. a server
+                # that ignored preload), re-probe once the first completion loaded the model.
+                if (
+                    step_idx == 0
+                    and completion.ok
+                    and auto_context_limit
+                    and ctx_source == "default"
+                ):
+                    post_ctx, post_src = resolve_context_limit(
+                        backend,
+                        explicit_limit=None,
+                        auto_probe=True,
+                        allow_warmup=False,
+                        completion_reserve=max(active_max_tokens, 1_024),
+                        default_limit=budget_cfg.max_context_tokens,
+                    )
+                    if post_src != "default" and post_ctx != budget_cfg.max_context_tokens:
+                        budget_cfg = budget_cfg.model_copy(update={"max_context_tokens": post_ctx})
+                        tracker.config = budget_cfg
+                        ctx.max_context_tokens = post_ctx
+                        ctx_source = post_src
                 tracker.record_step(completion.prompt_tokens, completion.completion_tokens)
                 if completion.ttft_s is not None:
                     ttft_samples.append(completion.ttft_s)
@@ -688,15 +889,28 @@ def run_model_loop(
                     completion.text or "",
                     schema_constrained=completion.schema_constrained,
                     edit_strategy=active_strategy,
+                    read_only=read_only,
                 )
                 if action is None:
-                    err_result = ToolResult(
-                        ok=False,
-                        output=(
+                    if completion.finish_reason == "length":
+                        kind_label = "read_file, search, or done" if read_only else "valid"
+                        parse_err_msg = (
+                            f"Your response hit max_tokens ({turn_max_tokens}) before closing "
+                            f"the JSON object. Be concise and emit one complete {kind_label} "
+                            "JSON action object."
+                        )
+                    elif read_only:
+                        parse_err_msg = (
+                            "Failed to parse your response as a valid read-only JSON action. "
+                            "Emit exactly one read_file, search, or done JSON object."
+                        )
+                    else:
+                        parse_err_msg = (
                             "Failed to parse your response as a valid JSON action. "
                             "Emit exactly one valid JSON action object."
-                        ),
-                    )
+                        )
+                    err_result = ToolResult(ok=False, output=parse_err_msg)
+                    recovery_next_turn = True
                     verdict = guard.record_parse_error()
                     trace.log_step(
                         prompt_tokens=completion.prompt_tokens,
@@ -751,9 +965,15 @@ def run_model_loop(
                         )
                         return trace.path
                     obs = f"{err_result.output}\n\n{tracker.status_line(est_tokens)}"
+                    raw_bad = completion.text or ""
+                    if len(raw_bad) > _FAILED_PARSE_CONTENT_MAX_CHARS:
+                        raw_bad = (
+                            raw_bad[:_FAILED_PARSE_CONTENT_MAX_CHARS]
+                            + "... [truncated malformed output]"
+                        )
                     ctx.add_turn(
                         step=step_idx,
-                        assistant_content=completion.text or "",
+                        assistant_content=raw_bad,
                         observation_content=obs,
                         summary=_summarize_turn(step_idx, None, err_result, None),
                     )
@@ -795,8 +1015,10 @@ def run_model_loop(
                         action,
                         edit_strategy=strategy,
                         retrieval=active_retrieval,
+                        read_only=read_only,
                     )
                 if isinstance(action, ReadFile) and tool_result.ok:
+                    gathered_read_evidence = True
                     try:
                         _record_read_range(
                             read_ranges,
@@ -810,6 +1032,8 @@ def run_model_loop(
                     max_read_tokens = max(
                         max_read_tokens, ctx.estimate_message_tokens(tool_result.output)
                     )
+                elif isinstance(action, Search) and tool_result.ok:
+                    gathered_read_evidence = True
 
                 edit_diff: str | None = None
                 is_edit = isinstance(
@@ -850,6 +1074,26 @@ def run_model_loop(
                 # Gate `done` on verification when verify_argv is configured — prevents premature
                 # exits (e.g. emitting done without editing or after a broken edit).
                 if isinstance(action, Done):
+                    if read_only:
+                        trace.log_step(
+                            prompt_tokens=completion.prompt_tokens,
+                            raw_completion=completion.text,
+                            parsed_action=action.model_dump(),
+                            tool_result=ToolResult(ok=True, output="ready to synthesize answer"),
+                            wall_time_s=completion.wall_time_s,
+                            completion_tokens=completion.completion_tokens,
+                            tokens_per_sec=completion.tokens_per_sec,
+                            ttft_s=completion.ttft_s,
+                            decode_tok_s=completion.decode_tok_s,
+                            cached_tokens=completion.cached_tokens,
+                            prefix_invalidated=prefix_invalidated,
+                            turn_max_tokens=turn_max_tokens,
+                            parse_path=parse_path,
+                            context_tokens_est=est_tokens,
+                            evicted_steps=evicted_now,
+                        )
+                        _synthesize_ask_answer()
+                        return trace.path
                     if not verify_argv or last_verify_passed:
                         trace.log_step(
                             prompt_tokens=completion.prompt_tokens,
@@ -1015,6 +1259,11 @@ def run_model_loop(
                     )
 
                 if verdict.decision == "halt":
+                    # In read-only `/ask` mode, if the model already read files and then
+                    # oscillated on redundant searches, synthesize the answer from what it read.
+                    if read_only and gathered_read_evidence:
+                        _synthesize_ask_answer()
+                        return trace.path
                     final_status, final_error = "loop_detected", verdict.reason
                     cat = "bad_edit_format" if verdict.event == "halt:edit_failures" else "loop"
                     trace.finish("loop_detected", verdict.reason, failure_category=cat)
@@ -1046,6 +1295,7 @@ def run_model_loop(
                     )
                 if verdict.decision == "nudge" and verdict.reason:
                     obs_parts.append(f"[Loop guard: {verdict.reason}]")
+                    recovery_next_turn = True
                 obs_parts.append(tracker.status_line(est_tokens))
                 ctx.add_turn(
                     step=step_idx,
@@ -1080,9 +1330,7 @@ def run_model_loop(
                         else workspace.diff_stat()
                     )
                 verified_state = last_verify_passed if verify_argv else None
-                verified_state = (
-                    last_verify_passed if verify_argv else None
-                )
+                verified_state = last_verify_passed if verify_argv else None
                 sink.emit(
                     RunFinished(
                         status=final_status,
@@ -1099,5 +1347,6 @@ def run_model_loop(
                             sum(decode_samples) / len(decode_samples) if decode_samples else None
                         ),
                         verified=verified_state,
+                        read_only=read_only,
                     )
                 )

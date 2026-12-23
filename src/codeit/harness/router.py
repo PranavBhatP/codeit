@@ -39,6 +39,7 @@ RouterBackend = Literal["heuristic", "llm"]
 DEFAULT_ROUTER_BACKEND: RouterBackend = "heuristic"
 
 TaskProfile = Literal[
+    "ask",
     "bug_fix",
     "type_hints",
     "helper_extract",
@@ -49,6 +50,9 @@ TaskProfile = Literal[
 ]
 
 DEFAULT_MIN_CONFIDENCE = 0.55
+# High-precision bar for auto-routing into read-only `ask` so ambiguous edit requests
+# never lose write tools accidentally.
+ASK_MIN_CONFIDENCE = 0.70
 # A whole_file edit appears twice in context (read_file + edit_file) plus JSON framing;
 # keeping target files <= 25% of max_context_tokens guarantees comfortable headroom across
 # any model/GPU context ceiling without hardcoding a magic line count.
@@ -67,6 +71,8 @@ class RoutePreset(BaseModel):
     max_tokens: int
     # Optional step floor for multi-file profiles (only applied when max_steps is default).
     min_steps: int | None = None
+    # True for read-only Q&A profiles routed into the two-stage `/ask` pipeline.
+    read_only: bool = False
 
 
 # Presets grounded in Phase 5 sweep results on 3B local models:
@@ -76,6 +82,14 @@ class RoutePreset(BaseModel):
 #   still overrides any preset).
 # - `general` matches `--mode direct` so low-confidence fallbacks never change baseline.
 ROUTE_PRESETS: dict[TaskProfile, RoutePreset] = {
+    "ask": RoutePreset(
+        profile="ask",
+        prompt_version="ask_v1",
+        edit_strategy=DEFAULT_EDIT_STRATEGY,
+        retrieval="tree_sitter",
+        max_tokens=768,
+        read_only=True,
+    ),
     "bug_fix": RoutePreset(
         profile="bug_fix",
         prompt_version="route_bug_fix_v1",
@@ -151,6 +165,51 @@ class ResolvedRoute(BaseModel):
     retrieval: RetrievalMode
     max_tokens: int
     min_steps: int | None = None
+    read_only: bool = False
+
+
+# Any imperative/mutation verb vetoes heuristic auto-routing to `ask` so edit prompts
+# phrased politely as questions ("Can you fix...?", "Add a docstring explaining...")
+# never get trapped in read-only mode. Users can always force `/ask` explicitly.
+_EDIT_INTENT_VETO_RE = re.compile(
+    r"\b(?:fix|edit|modify|update|change|add|create|write|implement|refactor|rename|"
+    r"remove|delete|drop|replace|convert|extract|annotate|insert|append|patch|rewrite|"
+    r"deduplicate|migrate|bump|revert|commit|make\s+\w+\s+return)\b",
+    re.I,
+)
+
+# Read-only question signals (only evaluated when `_EDIT_INTENT_VETO_RE` does not match).
+_ASK_HEURISTIC_RULES: list[tuple[re.Pattern[str], float, str]] = [
+    (
+        re.compile(r"\b(?:explain|describe|summarize|walk\s+(?:me\s+)?through|overview)\b", re.I),
+        3.5,
+        "read-only explanation request",
+    ),
+    (
+        re.compile(
+            r"^\s*(?:can\s+you\s+|could\s+you\s+|please\s+)?"
+            r"(?:what|why|how|where|which|who|does|do|is|are)\b",
+            re.I,
+        ),
+        3.0,
+        "interrogative question",
+    ),
+    (
+        re.compile(
+            r"\b(?:what\s+(?:does|is|are|happens|files?)|how\s+(?:does|do|is|are)|"
+            r"why\s+(?:does|do|is|are)|where\s+(?:is|are))\b",
+            re.I,
+        ),
+        2.5,
+        "code inquiry",
+    ),
+    (
+        re.compile(r"\b(?:show\s+me|list\s+(?:all|the)|find\s+(?:all|where)|tell\s+me)\b", re.I),
+        2.5,
+        "read-only lookup",
+    ),
+    (re.compile(r"\?\s*$"), 1.0, "question mark"),
+]
 
 
 # Weighted regex rules for zero-latency deterministic routing.
@@ -299,6 +358,20 @@ def route_heuristic(instruction: str) -> RouteDecision:
             scores[profile] = total
             matched_reasons[profile] = reasons
 
+    # Only consider read-only `ask` when no mutation/edit verb appears anywhere in the
+    # instruction, preventing false positives on polite edit requests ("Can you fix...?").
+    if not _EDIT_INTENT_VETO_RE.search(instruction):
+        ask_total = 0.0
+        ask_reasons: list[str] = []
+        for pattern, weight, label in _ASK_HEURISTIC_RULES:
+            if pattern.search(instruction):
+                ask_total += weight
+                ask_reasons.append(label)
+        # Require a clear read-only signal (a bare trailing '?' alone is not enough).
+        if ask_total >= 2.5:
+            scores["ask"] = ask_total
+            matched_reasons["ask"] = ask_reasons
+
     elapsed = time.perf_counter() - start
     if not scores:
         return RouteDecision(
@@ -389,7 +462,11 @@ def route_with_llm(
             wall_time_s=completion.wall_time_s,
         )
 
-    if payload.profile == "general" or payload.confidence < min_confidence:
+    if (
+        payload.profile == "general"
+        or payload.confidence < min_confidence
+        or (payload.profile == "ask" and payload.confidence < ASK_MIN_CONFIDENCE)
+    ):
         return RouteDecision(
             profile="general",
             confidence=payload.confidence,
@@ -467,7 +544,8 @@ def resolve_route(
             )
     else:
         decision = route_heuristic(instruction)
-        if decision.confidence < min_confidence and decision.profile != "general":
+        required_conf = ASK_MIN_CONFIDENCE if decision.profile == "ask" else min_confidence
+        if decision.confidence < required_conf and decision.profile != "general":
             decision = RouteDecision(
                 profile="general",
                 confidence=decision.confidence,
@@ -482,6 +560,7 @@ def resolve_route(
         edit_strategy_override is None
         and workspace is not None
         and max_context_tokens is not None
+        and not preset.read_only
         and decision.profile != "create_file"
     ):
         chosen_strategy, _ = select_edit_strategy_for_context(
@@ -499,4 +578,5 @@ def resolve_route(
         retrieval=retrieval_override or preset.retrieval,
         max_tokens=max_tokens_override if max_tokens_override is not None else preset.max_tokens,
         min_steps=preset.min_steps,
+        read_only=preset.read_only,
     )

@@ -167,7 +167,8 @@ files on disk.
 
 ## Deliverables Checklist
 
-- [x] CLI (`codeit edit "<instruction>"`, `codeit eval`, `codeit eval --sweep`, `codeit eval --report-from`)
+- [x] CLI (`codeit` / `codeit chat`, `codeit edit "<instruction>"`, `codeit eval`, `codeit eval --sweep`, `codeit eval --report-from`)
+- [x] Interactive inline workbench (`prompt_toolkit` + `RichLoopUI`, live Ollama/vLLM model discovery, `@file` & `/` completions, persistent multi-chat sessions, read-only two-stage `/ask`, checkpoint-safe `/undo`, active-model traced commits)
 - [x] Action schema + constrained decoding + fallback parser
 - [x] Tools: read / search / edit / run / done
 - [x] Pluggable edit strategies (search_replace / udiff / whole_file) + pre-apply AST validation
@@ -186,22 +187,28 @@ files on disk.
 `codeit` keeps the entire agent loop, context budgeting, edit validation, and trace logging in plain Python 3.12 with zero agent frameworks:
 
 ```text
-CLI (codeit edit / codeit eval --sweep)
-  └─► harness/loop.py (bounded multi-turn loop + full-read guard + run-level git rollback)
-        ├─► harness/budget.py   (steps, retries, derived total tokens, wall time, probed ctx cap)
-        ├─► harness/router.py   (task-specific routing, context-aware strategy, refactor step floor)
+CLI (codeit / codeit chat / codeit edit / codeit eval --sweep)
+  ├─► ui/interactive.py (inline prompt_toolkit shell, @file & / completions, menus, diff review)
+  │     ├─► llm/discovery.py    (live Ollama /api/tags + /api/ps & vLLM /v1/models + VRAM warnings)
+  │     ├─► harness/config.py   (saved user preferences + per-repo verify defaults)
+  │     ├─► harness/session.py  (persistent multi-chat SessionStore + Turn-0 [Session History])
+  │     └─► harness/commit.py   (active-model commit_msg_v1 generator + CommitEvent tracing)
+  └─► harness/loop.py (bounded multi-turn loop + two-stage read-only /ask + checkpoint rollback)
+        ├─► harness/budget.py   (steps, retries, derived total tokens, cold-start auto-probed ctx)
+        ├─► harness/router.py   (task routing incl. edit-vetoed `ask`, context-aware edit strategy)
         ├─► harness/context.py  (server-calibrated token est., pinned repo map, watermarked compaction)
         ├─► harness/guards.py   (thought-free fingerprinting, identical/oscillation/thrash halts)
         ├─► llm/{ollama,vllm}.py (OpenAI-compatible SSE streaming + JSON Schema constrained decoding)
-        ├─► actions/{schema,parse}.py (Pydantic discriminated union + tolerant fallback parser)
+        ├─► actions/{schema,parse}.py (Pydantic discriminated union + read-only schema + fallback)
         ├─► tools/dispatch.py
+        │     ├─► workspace.py   (index-neutral git tree checkpoints, session-scoped commit & stash)
         │     ├─► repo_map.py    (compact Turn-0 [Repo] snapshot + append-only [Repo delta] diffs)
         │     ├─► read.py        (1-indexed windowing, 8KB cap, missing-file path hints)
         │     ├─► retrieval.py   (hybrid tree-sitter definitions + [References] + filename grep fallback)
         │     ├─► edits/         (resilient search_replace | udiff | guarded whole_file + ast.parse)
         │     └─► run.py         (accident containment: no shell, argv, cwd pin, scrubbed env, deny-list)
         ├─► harness/verify.py   (done-gated verification, full pytest -vv diffs, max_steps safety net)
-        └─► harness/trace.py    (JSONL: Header, Step*, End, optional EvalOutcome)
+        └─► harness/trace.py    (JSONL: Header, Step*, End, optional EvalOutcome / CommitEvent)
               └─► eval/{runner,sweep,taxonomy,report}.py (reproducible tables strictly from traces)
 ```
 
@@ -379,6 +386,39 @@ depth, aimed at a bottleneck the traces prove exists.
 
 ---
 
+## Interactive Workbench (`codeit` / `codeit chat`)
+
+Running bare `codeit` in a terminal (or `codeit chat --repo <path>`) launches an inline, Claude-Code/Aider-style workbench built on `prompt_toolkit` and `RichLoopUI`. Everything stays in normal terminal scrollback so diffs and answers remain copy-pasteable over SSH/tmux.
+
+```bash
+# Start interactive mode in the current git repository
+codeit
+
+# Target another repo or resume the latest saved chat for that repo
+codeit chat --repo /path/to/repo
+codeit chat --repo /path/to/repo --resume
+```
+
+**Core interactive features:**
+- **Live model discovery & cold-start auto-context:** `/model` probes Ollama (`/api/tags` + `/api/ps`) and vLLM (`/v1/models`), badges VRAM-loaded models, warns above the 6GB VRAM budget, and preloads cold Ollama models with a zero-token `/api/generate` call so Turn 0 immediately sees the true server-allocated context window.
+- **Inline completions:** Type `/` for the slash-command dropdown or `@` anywhere in a prompt to tab-complete repository file paths (automatically stripped of `@` on valid repo paths before reaching the model).
+- **Checkpoint-safe multi-turn editing:** Before each edit turn, `Workspace.create_checkpoint()` snapshots the working tree via a temporary `GIT_INDEX_FILE` + `git write-tree` (never touching `.git/index` or `git stash`). If Turn 2 fails or is cancelled with `Ctrl-C`, rollback restores only Turn 2 while keeping Turn 1's accepted edits intact.
+- **Post-task diff review & active-model commits:** After each successful edit turn, review the colored diff and choose **Commit**, **Keep uncommitted & continue chatting**, **View full diff**, or **Revert**. Commit messages are drafted by the **currently loaded model** (`prompts/commit_msg_v1.txt`, avoiding 6GB VRAM model swaps), include every pending uncommitted turn's instruction + cumulative diff, trace a `CommitEvent` record, and stage strictly session-modified files so stray untracked files are never swept into commits.
+- **Persistent multi-chat sessions & per-chat `/verify`:** Chats persist atomically under `~/.local/state/codeit/sessions/` (outside target repos) with per-session verification commands and a dirty-tree switch guard (`Commit / Stash session files / Keep dirty / Cancel`).
+- **Two-stage read-only `/ask` + router auto-routing:** Read-only Q&A separates constrained `read_file`/`search` gathering (Stage 1) from live-streamed unconstrained Markdown synthesis (Stage 2) on the same KV-cached prefix. In `routed` mode, pure questions (*"explain main.py"*, *"why does X fail?"*) auto-route to `ask` (with an edit-verb veto to prevent false positives), while explicit `/ask <question>` guarantees read-only execution unconditionally.
+
+| Command | Action |
+|---|---|
+| `/ask <question>` | Force read-only two-stage Q&A (live-streamed Markdown answer, zero edits) |
+| `/model` | Pick backend (`ollama` / `vllm`), configure server URLs, and select from live models |
+| `/settings` | Interactive menu for mode, router backend, edit strategy, retrieval, verify, budgets |
+| `/verify [cmd \| off]` | Set or disable verification for the current chat session |
+| `/diff` · `/commit` · `/undo` | Inspect session diff, commit pending session files, or revert the last kept turn |
+| `/sessions` · `/new` · `/rename` · `/history` | Switch, create, rename, delete, or inspect persistent multi-chat sessions |
+| `/trace` · `/repo [path]` · `/help` · `/exit` | View last-run telemetry, switch target repo, show help, or exit |
+
+---
+
 ## Scripting Guide
 
 `codeit` is designed to be easy to automate from both shell scripts and Python.
@@ -464,18 +504,21 @@ jq -c 'select(.type == "step") | {step, action: .parsed_action.action, ok: .tool
 ## Repo Structure
 
 ```
-codeit/
-├── harness/          # loop, budgets, context manager, trace logging
-├── llm/              # vLLM + Ollama clients behind one interface
-├── actions/          # Pydantic action schema + parser/fallback
-├── tools/            # read / search / edit / run implementations
-│   └── edits/        # pluggable edit strategies
-├── prompts/          # versioned prompt templates
+src/codeit/
+├── harness/          # loop, budgets, router, context, guards, sessions, commit, config, trace
+├── llm/              # vLLM + Ollama OpenAI-compat clients + live model discovery
+├── actions/          # Pydantic action schema (edit + read-only) + parser/fallback
+├── tools/            # workspace checkpoints, repo_map, read, retrieval, search, run
+│   └── edits/        # pluggable edit strategies + AST/symbol validation
+├── ui/               # typed EventSink, RichLoopUI, RichEvalUI, inline interactive shell
+├── prompts/          # versioned prompt templates (system, router, routes, ask, commit_msg)
 ├── eval/
-│   ├── tasks/        # benchmark fixtures (git repos + oracles)
+│   ├── tasks/        # 15 benchmark fixtures (git repos + oracles)
 │   ├── runner.py
+│   ├── sweep.py
+│   ├── taxonomy.py
 │   └── report.py
 └── cli.py
-tests/                # harness unit tests (not the benchmark)
-traces/               # JSONL run logs (gitignored)
+tests/                # offline harness unit tests (150+ tests, no live server required)
+traces/               # JSONL run logs (gitignored; interactive traces default to ~/.local/state/codeit/traces)
 ```

@@ -1,0 +1,4 @@
+Now answer the user's question directly in clear, concise Markdown based strictly on the code and context you inspected above.
+- Do not output JSON or tool calls.
+- Ground every claim in what you read, referencing relevant file paths, symbols, or line numbers where helpful.
+- Keep the answer focused and concise (a short paragraph or a few clear bullet points).

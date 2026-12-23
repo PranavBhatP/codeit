@@ -91,3 +91,24 @@ def test_stage_and_commit_only_commits_session_paths(tmp_path: Path) -> None:
     assert ".env.local" in status_map
     assert "calc.py" not in status_map
     assert "helper.py" not in status_map
+
+
+def test_stash_paths_stashes_only_session_files(tmp_path: Path) -> None:
+    ws = _init_repo(tmp_path / "repo", {"app.py": "x = 1\n"})
+    (ws.root / "stray.txt").write_text("keep me\n", encoding="utf-8")
+    (ws.root / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (ws.root / "new_mod.py").write_text("y = 3\n", encoding="utf-8")
+
+    ok, detail = ws.stash_paths("codeit:test-session", paths=["app.py", "new_mod.py"])
+    assert ok is True
+    assert detail
+
+    assert (ws.root / "app.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert not (ws.root / "new_mod.py").exists()
+    # Unrelated stray untracked file must remain untouched.
+    assert (ws.root / "stray.txt").read_text(encoding="utf-8") == "keep me\n"
+
+    stashes = subprocess.run(
+        ["git", "stash", "list"], cwd=ws.root, capture_output=True, text=True, check=True
+    ).stdout
+    assert "codeit:test-session" in stashes

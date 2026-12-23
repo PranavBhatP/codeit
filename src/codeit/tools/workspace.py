@@ -328,6 +328,42 @@ class Workspace:
 
         return True, self.head_sha() or "committed"
 
+    def stash_paths(
+        self,
+        label: str,
+        *,
+        paths: Sequence[str],
+    ) -> tuple[bool, str]:
+        """Stash ONLY `paths` (including newly created untracked files) with a label.
+
+        Used by the interactive dirty-tree switch guard when switching chat sessions
+        without sweeping unrelated untracked files into the stash.
+        """
+        if not self.is_git_repo():
+            return False, f"not a git repository: {self.root}"
+        unique_paths: list[str] = []
+        seen: set[str] = set()
+        for raw in paths:
+            rel = raw.strip()
+            if not rel or rel in seen:
+                continue
+            try:
+                self.resolve_path(rel)
+            except PathContainmentError as exc:
+                return False, str(exc)
+            seen.add(rel)
+            unique_paths.append(rel)
+        if not unique_paths:
+            return False, "no session-modified files to stash"
+
+        msg = label.strip() or "codeit session stash"
+        proc = self._git("stash", "push", "-u", "-m", msg, "--", *unique_paths)
+        if proc.returncode != 0:
+            err = proc.stderr.strip() or proc.stdout.strip() or "git stash failed"
+            return False, err
+        out = proc.stdout.strip() or f"stashed {len(unique_paths)} file(s)"
+        return True, out
+
     def revert(self) -> None:
         """Restore tracked files and remove untracked files created during a failed edit."""
         if not self.is_git_repo():

@@ -1,6 +1,7 @@
 Classify the coding instruction into exactly one profile. Respond with a single JSON object and nothing else.
 
 Profiles:
+- "ask": read-only question asking to explain, summarize, describe, or locate code with NO request to edit, fix, add, or modify any files
 - "bug_fix": fixing a bug, error, off-by-one, wrong sort/edge-case behavior
 - "type_hints": adding or fixing Python type annotations / signatures
 - "helper_extract": extracting duplicated code into a shared helper function

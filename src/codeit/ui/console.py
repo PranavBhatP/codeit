@@ -127,11 +127,31 @@ class RichLoopUI:
         self._last_live_refresh: float = 0.0
         self._current_step: int = 0
         self._current_max_steps: int = 0
+        self._streaming_answer: bool = False
+        self.answer_rendered: bool = False
 
     def _stop_live(self) -> None:
         if self._live is not None:
             self._live.stop()
             self._live = None
+
+    def _answer_panel(self, markdown_text: str, *, streaming: bool = False) -> Panel:
+        body = (
+            Markdown(markdown_text)
+            if markdown_text.strip()
+            else Text("Drafting answer...", style="dim")
+        )
+        title = "[bold cyan]Answer[/bold cyan]"
+        if streaming:
+            title += " [dim]· streaming[/dim]"
+        return Panel(
+            body,
+            title=title,
+            title_align="left",
+            border_style="cyan",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
 
     def _spinner_renderable(self, status_msg: str) -> Text:
         text = Text("  ⠋ ", style="cyan")
@@ -151,13 +171,21 @@ class RichLoopUI:
             self._on_run_finished(event)
 
     def _on_run_started(self, ev: RunStarted) -> None:
+        self.answer_rendered = False
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="dim", justify="right", no_wrap=True)
         grid.add_column(overflow="fold")
 
         repo_label = f"{ev.repo_name} @ {ev.head_sha}" if ev.head_sha else ev.repo_name
         model_label = f"{ev.backend} / {ev.model}" if ev.model else ev.backend
-        if ev.mode == "routed":
+        if ev.read_only and ev.mode == "routed":
+            mode_label = (
+                f"routed -> {ev.route_profile} "
+                f"({ev.route_source}, {ev.route_confidence:.0%}) [read-only]"
+            )
+        elif ev.read_only:
+            mode_label = "ask (read-only)"
+        elif ev.mode == "routed":
             mode_label = (
                 f"routed -> {ev.route_profile} ({ev.route_source}, {ev.route_confidence:.0%})"
             )
@@ -166,11 +194,14 @@ class RichLoopUI:
 
         grid.add_row("Repo", Text(repo_label, style="bold"))
         grid.add_row("Model", Text(model_label, style="cyan"))
-        grid.add_row("Mode", Text(mode_label, style="magenta" if ev.mode == "routed" else ""))
-        grid.add_row(
-            "Harness",
-            Text(f"{ev.edit_strategy} · {ev.retrieval} · {ev.prompt_version}"),
+        mode_style = "cyan" if ev.read_only else ("magenta" if ev.mode == "routed" else "")
+        grid.add_row("Mode", Text(mode_label, style=mode_style))
+        harness_label = (
+            f"read-only · {ev.retrieval} · {ev.prompt_version}"
+            if ev.read_only
+            else f"{ev.edit_strategy} · {ev.retrieval} · {ev.prompt_version}"
         )
+        grid.add_row("Harness", Text(harness_label))
         ctx_src = (
             f" [{ev.context_limit_source}]"
             if ev.context_limit_source and ev.context_limit_source != "default"
@@ -203,6 +234,7 @@ class RichLoopUI:
         self._last_live_refresh = 0.0
         self._current_step = ev.step + 1
         self._current_max_steps = ev.max_steps
+        self._streaming_answer = ev.is_answer
 
         if ev.prefix_invalidated and ev.evicted_steps > 0:
             self.console.print(
@@ -210,17 +242,26 @@ class RichLoopUI:
             )
 
         if self._live_spinner:
-            msg = (
-                f"Step {self._current_step}/{ev.max_steps} · "
-                f"prefilling (~{ev.est_context_tokens:,} ctx tok)..."
-            )
-            self._live = Live(
-                self._spinner_renderable(msg),
-                console=self.console,
-                transient=True,
-                refresh_per_second=12,
-            )
-            self._live.start()
+            if ev.is_answer:
+                self._live = Live(
+                    self._answer_panel("", streaming=True),
+                    console=self.console,
+                    transient=False,
+                    refresh_per_second=12,
+                )
+                self._live.start()
+            else:
+                msg = (
+                    f"Step {self._current_step}/{ev.max_steps} · "
+                    f"prefilling (~{ev.est_context_tokens:,} ctx tok)..."
+                )
+                self._live = Live(
+                    self._spinner_renderable(msg),
+                    console=self.console,
+                    transient=True,
+                    refresh_per_second=12,
+                )
+                self._live.start()
 
     def _on_token_delta(self, ev: TokenDelta) -> None:
         self._stream_buf.append(ev.delta)
@@ -231,6 +272,9 @@ class RichLoopUI:
             return
         self._last_live_refresh = now
         joined = "".join(self._stream_buf)
+        if self._streaming_answer:
+            self._live.update(self._answer_panel(joined, streaming=True))
+            return
         elapsed = max(0.01, now - self._step_start_t)
         est_tok = max(1, len(joined) // 4)
         m = _THOUGHT_PREVIEW_RE.search(joined)
@@ -245,7 +289,17 @@ class RichLoopUI:
         self._live.update(self._spinner_renderable(msg))
 
     def _on_step_completed(self, ev: StepCompleted) -> None:
-        self._stop_live()
+        if ev.is_answer and ev.tool_ok and ev.tool_output.strip():
+            if self._live is not None:
+                # Finalize live-streamed panel cleanly without the "streaming" badge.
+                self._live.update(self._answer_panel(ev.tool_output, streaming=False))
+                self._stop_live()
+            else:
+                self.console.print(self._answer_panel(ev.tool_output, streaming=False))
+            self.answer_rendered = True
+        else:
+            self._stop_live()
+        self._streaming_answer = False
 
         if ev.thought:
             thought_clean = " ".join(ev.thought.split())
@@ -319,7 +373,9 @@ class RichLoopUI:
         self._stop_live()
 
         if ev.status == "ok":
-            if ev.verified is True:
+            if ev.read_only:
+                badge, color = ("✓ Answered", "cyan")
+            elif ev.verified is True:
                 badge, color = ("✓ Done (verified)", "green")
             elif ev.verified is None:
                 badge, color = ("✓ Done (unverified)", "yellow")

@@ -37,7 +37,12 @@ class VllmBackend(OpenAICompatBackend):
         # OpenAI field, which is exactly why the backends are separate classes.
         body["guided_json"] = schema
 
-    def probe_context_length(self, *, timeout_s: float = 2.0) -> tuple[int, str] | None:
+    def probe_context_length(
+        self,
+        *,
+        timeout_s: float = 2.0,
+        allow_warmup: bool = False,
+    ) -> tuple[int, str] | None:
         """Read vLLM's pre-allocated `max_model_len` from `GET /v1/models`."""
         headers = {"Authorization": f"Bearer {self.api_key}"}
         try:

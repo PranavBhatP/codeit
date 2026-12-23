@@ -31,6 +31,7 @@ def dispatch_action(
     *,
     edit_strategy: EditStrategy | None = None,
     retrieval: RetrievalMode = "grep",
+    read_only: bool = False,
 ) -> ToolResult:
     if isinstance(action, ReadFile):
         return read_file(
@@ -44,9 +45,25 @@ def dispatch_action(
             return search_symbols(workspace, action.query, path=action.path)
         return search(workspace, action.query, path=action.path)
     if isinstance(action, (EditFileSearchReplace, EditFileUdiff, EditFileWholeFile)):
+        if read_only:
+            return ToolResult(
+                ok=False,
+                output=(
+                    "read-only mode: edit_file is disabled; "
+                    "use read_file, search, or done to answer the question"
+                ),
+            )
         strategy = edit_strategy or get_edit_strategy()
         return strategy.apply(workspace, action)
     if isinstance(action, RunCommand):
+        if read_only:
+            return ToolResult(
+                ok=False,
+                output=(
+                    "read-only mode: run_command is disabled; "
+                    "use read_file, search, or done to answer the question"
+                ),
+            )
         return run_command(workspace, action.argv)
     if isinstance(action, Done):
         return ToolResult(ok=True, output=action.summary or "done")

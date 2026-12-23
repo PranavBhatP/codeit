@@ -311,3 +311,132 @@ def test_loop_auto_context_limit_and_cli_defaults(tmp_path: Path) -> None:
     assert eval_args.max_context_tokens == 3500
     assert eval_args.max_total_tokens is None
     assert eval_args.auto_context is False
+
+
+def test_ollama_cold_start_preloads_and_resolves_context_before_turn_0(tmp_path: Path) -> None:
+    repo = tmp_path / "cold-repo"
+    traces = tmp_path / "traces"
+    _make_repo(repo, {"mod.py": "x = 1\n"})
+
+    state = {"loaded": False, "generate_calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ps":
+            if state["loaded"]:
+                return httpx.Response(
+                    200,
+                    json={"models": [{"name": "qwen2.5-coder:7b", "context_length": 8192}]},
+                )
+            return httpx.Response(200, json={"models": []})
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json={"parameters": ""})
+        if request.url.path == "/api/generate":
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload["model"] == "qwen2.5-coder:7b"
+            assert payload["prompt"] == ""
+            state["loaded"] = True
+            state["generate_calls"] += 1
+            return httpx.Response(200, json={"done": True})
+        return httpx.Response(
+            200,
+            json={
+                "id": "1",
+                "model": "qwen2.5-coder:7b",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps({"action": "done", "summary": "ok"}),
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 15},
+            },
+        )
+
+    backend = OllamaBackend(
+        model="qwen2.5-coder:7b",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        trace_path = run_model_loop(
+            "Fix mod.py",
+            traces,
+            backend,
+            repo_dir=repo,
+            mode="routed",
+            auto_context_limit=True,
+        )
+    finally:
+        backend.close()
+
+    assert state["generate_calls"] == 1
+    hdr = read_trace(trace_path)[0]
+    assert isinstance(hdr, Header)
+    assert hdr.config["max_context_tokens"] == 7168
+    assert hdr.config["context_limit_source"] == "ollama_ps"
+
+
+def test_ollama_post_step0_refresh_upgrades_context_when_preload_unavailable(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "fallback-repo"
+    traces = tmp_path / "traces"
+    _make_repo(repo, {"mod.py": "x = 1\n"})
+
+    state = {"loaded": False}
+    chat_steps = [
+        json.dumps({"action": "read_file", "path": "mod.py"}),
+        json.dumps({"action": "done", "summary": "ok"}),
+    ]
+    seen_step1_budget = ""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen_step1_budget
+        if request.url.path == "/api/ps":
+            if state["loaded"]:
+                return httpx.Response(
+                    200,
+                    json={"models": [{"name": "qwen2.5-coder:7b", "context_length": 8192}]},
+                )
+            return httpx.Response(200, json={"models": []})
+        if request.url.path in ("/api/show", "/api/generate"):
+            return httpx.Response(404)
+        body = json.loads(request.content.decode("utf-8"))
+        if len(body["messages"]) >= 4:
+            seen_step1_budget = body["messages"][-1]["content"]
+        state["loaded"] = True
+        return httpx.Response(
+            200,
+            json={
+                "id": "1",
+                "model": "qwen2.5-coder:7b",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": chat_steps.pop(0)},
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 15},
+            },
+        )
+
+    backend = OllamaBackend(
+        model="qwen2.5-coder:7b",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        run_model_loop(
+            "Fix mod.py",
+            traces,
+            backend,
+            repo_dir=repo,
+            mode="routed",
+            auto_context_limit=True,
+        )
+    finally:
+        backend.close()
+
+    # Step 1's `[Budget: ...]` observation must already reflect the upgraded 7168 context ceiling.
+    assert "/7168 tok" in seen_step1_budget

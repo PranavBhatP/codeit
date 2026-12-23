@@ -248,3 +248,36 @@ def test_rich_loop_ui_marks_unverified_done_when_no_verify_cmd(tmp_path: Path) -
 
     rendered = console.export_text()
     assert "✓ Done (unverified)" in rendered
+
+
+def test_rich_loop_ui_streams_stage2_ask_markdown_answer_panel(tmp_path: Path) -> None:
+    repo = tmp_path / "ask-repo"
+    traces = tmp_path / "traces"
+    _make_repo(repo, {"mod.py": "def greet():\n    return 'hi'\n"})
+
+    backend = _mock_backend(
+        [
+            json.dumps({"action": "read_file", "path": "mod.py"}),
+            json.dumps({"action": "done", "summary": "ready to answer"}),
+            "### Summary\n\n- `greet()` returns `'hi'`.",
+        ]
+    )
+    console = Console(record=True, force_terminal=True, width=100)
+    ui = RichLoopUI(console=console, live_spinner=True)
+    try:
+        run_model_loop(
+            "What does mod.py do?",
+            traces,
+            backend,
+            repo_dir=repo,
+            read_only=True,
+            sink=ui,
+        )
+    finally:
+        backend.close()
+
+    assert ui.answer_rendered is True
+    rendered = console.export_text()
+    assert "Answer" in rendered
+    assert "greet() returns 'hi'" in rendered
+    assert "✓ Answered" in rendered

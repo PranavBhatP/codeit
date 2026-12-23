@@ -7,11 +7,11 @@ providing arrow-key menus for model discovery, settings, and post-task git revie
 
 from __future__ import annotations
 
+import re
 import shlex
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol, TypeVar
+from typing import Protocol, TypeVar
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit import prompt as pt_prompt
@@ -22,6 +22,7 @@ from prompt_toolkit.shortcuts import choice as pt_choice
 from prompt_toolkit.styles import Style
 from rich import box
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -39,8 +40,27 @@ from codeit.harness.config import (
     load_user_config,
     save_user_config,
 )
+from codeit.harness.context import truncate_head_tail
 from codeit.harness.loop import run_model_loop
-from codeit.harness.trace import CommitEvent, End, Step, append_commit_event, read_trace
+from codeit.harness.router import ASK_MIN_CONFIDENCE, route_heuristic
+from codeit.harness.session import (
+    DEFAULT_SESSION_HISTORY_CHARS,
+    DEFAULT_SESSIONS_DIR,
+    ChatSession,
+    ChatTurn,
+    ReviewDecision,
+    SessionStore,
+    derive_session_title,
+    format_session_history,
+)
+from codeit.harness.trace import (
+    CommitEvent,
+    End,
+    Header,
+    Step,
+    append_commit_event,
+    read_trace,
+)
 from codeit.llm import (
     Backend,
     BackendName,
@@ -50,7 +70,8 @@ from codeit.llm import (
     discover_all_backends,
     format_model_choice,
 )
-from codeit.tools.workspace import Workspace, WorkspaceCheckpoint
+from codeit.tools.repo_map import _list_repo_files
+from codeit.tools.workspace import PathContainmentError, Workspace, WorkspaceCheckpoint
 from codeit.ui.console import RichLoopUI, render_diff_text
 
 T = TypeVar("T")
@@ -59,15 +80,19 @@ DEFAULT_HISTORY_PATH = Path.home() / ".local" / "state" / "codeit" / "history"
 # Keep interactive traces outside target repositories by default so running `codeit`
 # inside an arbitrary git repo never pollutes `search`, diffs, or checkpoint rollbacks.
 DEFAULT_INTERACTIVE_TRACE_DIR = Path.home() / ".local" / "state" / "codeit" / "traces"
-DEFAULT_SESSION_HISTORY_CHARS = 1_600
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/ask", "Ask a read-only question about the repo or recent changes (no edits)"),
     ("/model", "Pick backend (Ollama/vLLM) and live model"),
     ("/settings", "Configure mode, edit strategy, retrieval, verify, budgets"),
     ("/verify", "Set or disable verification command (e.g. /verify pytest -q | /verify off)"),
     ("/diff", "Show colored diff of uncommitted session changes"),
     ("/commit", "Generate a commit message and commit pending session changes"),
     ("/undo", "Revert the last kept uncommitted task"),
+    ("/sessions", "Switch, rename, create, or delete saved chat sessions"),
+    ("/new", "Start a fresh chat session (optional title: /new Fix parser)"),
+    ("/rename", "Rename the current chat session"),
+    ("/history", "Show turns, outcomes, commits, and traces in this chat"),
     ("/trace", "Inspect step telemetry from the last run"),
     ("/repo", "Switch target git repository (e.g. /repo /path/to/repo)"),
     ("/help", "Show interactive command reference"),
@@ -87,24 +112,95 @@ _PT_STYLE = Style.from_dict(
 )
 
 
-class _SlashCommandCompleter(Completer):
-    """Show live slash-command dropdown completions when the user types `/`."""
+_AT_TOKEN_RE = re.compile(r"(?:^|(?<=\s))@([^\s@]*)$")
+_AT_MENTION_RE = re.compile(r"(^|\s)@([^\s@,;:!?()\[\]{}\"']+)")
+
+
+def normalize_at_file_mentions(text: str, workspace: Workspace | None) -> str:
+    """Strip the leading `@` from `@rel/path` mentions that resolve to existing repo files.
+
+    Why strip `@` before sending to the model: `@file` tab-completion gives users fast
+    path autocomplete in the prompt, while stripping `@` on real repo files guarantees
+    small 3B–7B models never pass literal `"@tasks.py"` into `read_file` or `edit_file`.
+    Decorators (`@dataclass`) and emails (`a@b.com`) are untouched.
+    """
+    if workspace is None or "@" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        lead, raw_path = match.group(1), match.group(2)
+        trimmed = raw_path.rstrip(".")
+        trailing = raw_path[len(trimmed) :]
+        if not trimmed:
+            return match.group(0)
+        try:
+            resolved = workspace.resolve_path(trimmed)
+        except PathContainmentError:
+            return match.group(0)
+        if resolved.is_file():
+            return f"{lead}{trimmed}{trailing}"
+        return match.group(0)
+
+    return _AT_MENTION_RE.sub(_replace, text)
+
+
+class _InteractiveCompleter(Completer):
+    """Show live `/` slash-command completions and `@file` repo-path completions."""
+
+    def __init__(self, file_provider: Callable[[], Sequence[str]] | None = None) -> None:
+        self._file_provider = file_provider
 
     def get_completions(
         self, document: Document, complete_event: CompleteEvent
     ) -> Iterable[Completion]:
-        text = document.text_before_cursor.lstrip()
-        if not text.startswith("/") or " " in text:
+        before = document.text_before_cursor
+        stripped = before.lstrip()
+        if stripped.startswith("/") and " " not in stripped:
+            prefix = stripped.lower()
+            for cmd, desc in SLASH_COMMANDS:
+                if cmd.startswith(prefix):
+                    yield Completion(
+                        cmd,
+                        start_position=-len(stripped),
+                        display=cmd,
+                        display_meta=desc,
+                    )
             return
-        prefix = text.lower()
-        for cmd, desc in SLASH_COMMANDS:
-            if cmd.startswith(prefix):
-                yield Completion(
-                    cmd,
-                    start_position=-len(text),
-                    display=cmd,
-                    display_meta=desc,
-                )
+
+        if self._file_provider is None:
+            return
+        match = _AT_TOKEN_RE.search(before)
+        if not match:
+            return
+        query = match.group(1).lower()
+        replace_len = len(match.group(1)) + 1  # include '@'
+        files = list(self._file_provider())
+        if not files:
+            return
+
+        # Rank prefix matches first, then basename prefix, then substring matches.
+        scored: list[tuple[int, str]] = []
+        for rel in files:
+            low = rel.lower()
+            base = Path(rel).name.lower()
+            if not query:
+                scored.append((0, rel))
+            elif low.startswith(query):
+                scored.append((0, rel))
+            elif base.startswith(query):
+                scored.append((1, rel))
+            elif query in low:
+                scored.append((2, rel))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        for _, rel in scored[:25]:
+            parent = Path(rel).parent.as_posix()
+            meta = "" if parent == "." else parent
+            yield Completion(
+                f"@{rel}",
+                start_position=-replace_len,
+                display=f"@{rel}",
+                display_meta=meta,
+            )
 
 
 class Prompter(Protocol):
@@ -126,7 +222,11 @@ class Prompter(Protocol):
 class PromptToolkitPrompter:
     """Inline `prompt_toolkit` implementation (never enters alternate screen)."""
 
-    def __init__(self, history_path: Path | None = DEFAULT_HISTORY_PATH) -> None:
+    def __init__(
+        self,
+        history_path: Path | None = DEFAULT_HISTORY_PATH,
+        file_provider: Callable[[], Sequence[str]] | None = None,
+    ) -> None:
         if history_path is not None:
             try:
                 history_path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,12 +236,16 @@ class PromptToolkitPrompter:
         else:
             history = InMemoryHistory()
 
+        self._completer = _InteractiveCompleter(file_provider=file_provider)
         self._session: PromptSession[str] = PromptSession(
-            completer=_SlashCommandCompleter(),
+            completer=self._completer,
             complete_while_typing=True,
             history=history,
             style=_PT_STYLE,
         )
+
+    def set_file_provider(self, file_provider: Callable[[], Sequence[str]]) -> None:
+        self._completer._file_provider = file_provider
 
     def read_input(self, prompt_text: str, *, toolbar_text: str = "") -> str | None:
         try:
@@ -183,75 +287,26 @@ class PromptToolkitPrompter:
             return None
 
 
-ReviewDecision = Literal["committed", "kept", "reverted", "none"]
+# Backwards-compatible alias for Milestone 1 imports.
+TurnSummary = ChatTurn
+
+__all_exports_guard__ = (DEFAULT_SESSION_HISTORY_CHARS, ReviewDecision)
 
 
-@dataclass
-class TurnSummary:
-    turn_index: int
-    instruction: str
-    status: str
-    summary: str
-    trace_path: Path
-    files_touched: list[str] = field(default_factory=list)
-    checkpoint_before: WorkspaceCheckpoint | None = None
-    review_decision: ReviewDecision = "none"
-    commit_sha: str | None = None
-    commit_subject: str | None = None
+def _short_timestamp(dt: object) -> str:
+    if hasattr(dt, "strftime"):
+        return dt.strftime("%Y-%m-%d %H:%M")  # type: ignore[no-any-return]
+    return ""
 
 
-def format_session_history(
-    turns: Sequence[TurnSummary],
-    *,
-    max_chars: int = DEFAULT_SESSION_HISTORY_CHARS,
-) -> str | None:
-    """Build a compact Turn-0 `[Session History]` block for follow-up tasks.
-
-    Keeps the summary strictly bounded so follow-up tasks stay well inside the 6GB
-    VRAM budget while retaining awareness of earlier changes in the session.
-    """
-    relevant = [t for t in turns if t.review_decision != "reverted"]
-    if not relevant:
-        return None
-
-    lines: list[str] = []
-    for t in relevant[-6:]:
-        files = ", ".join(t.files_touched[:5])
-        if len(t.files_touched) > 5:
-            files += f" (+{len(t.files_touched) - 5} more)"
-        outcome = t.review_decision
-        if t.commit_sha:
-            outcome = f"committed {t.commit_sha}"
-        summary_part = f" — {t.summary}" if t.summary else ""
-        files_part = f" [files: {files}]" if files else ""
-        instr_short = " ".join(t.instruction.split())
-        if len(instr_short) > 120:
-            instr_short = instr_short[:117] + "..."
-        lines.append(
-            f"- Turn {t.turn_index} ({t.status}, {outcome}): "
-            f"{instr_short}{files_part}{summary_part}"
-        )
-
-    header = "[Session History — earlier turns in this chat]\n"
-    body_lines: list[str] = []
-    used = len(header)
-    for line in reversed(lines):
-        if used + len(line) + 1 > max_chars:
-            break
-        body_lines.append(line)
-        used += len(line) + 1
-    if not body_lines:
-        return None
-    body_lines.reverse()
-    return header + "\n".join(body_lines)
-
-
-def _extract_trace_outcome(trace_path: Path) -> tuple[str, str]:
-    """Read `(end_status, done_summary)` from a completed JSONL trace."""
+def _extract_trace_outcome(trace_path: Path) -> tuple[str, str, bool]:
+    """Read `(end_status, done_summary, was_read_only)` from a completed JSONL trace."""
     try:
         records = read_trace(trace_path)
     except Exception:
-        return "error", ""
+        return "error", "", False
+    hdr = next((r for r in records if isinstance(r, Header)), None)
+    was_read_only = bool(hdr.config.get("read_only")) if hdr is not None else False
     end = next((r for r in reversed(records) if isinstance(r, End)), None)
     status = end.status if end is not None else "error"
     if end is not None and end.error == "cancelled by user":
@@ -264,7 +319,7 @@ def _extract_trace_outcome(trace_path: Path) -> tuple[str, str]:
                 if isinstance(raw_sum, str) and raw_sum.strip():
                     summary = raw_sum.strip()
                     break
-    return status, summary
+    return status, summary, was_read_only
 
 
 BackendFactory = Callable[[BackendName, str, str], Backend]
@@ -289,6 +344,10 @@ class InteractiveSession:
         *,
         repo_dir: Path | None = None,
         trace_dir: Path = DEFAULT_INTERACTIVE_TRACE_DIR,
+        sessions_dir: Path | None = DEFAULT_SESSIONS_DIR,
+        session_store: SessionStore | None = None,
+        resume: bool = False,
+        persist_sessions: bool = True,
         config: UserConfig | None = None,
         config_path: Path | None = DEFAULT_CONFIG_PATH,
         persist_config: bool = True,
@@ -306,6 +365,8 @@ class InteractiveSession:
         self.trace_dir = trace_dir.expanduser().resolve()
         self.config_path = config_path
         self.persist_config = persist_config
+        self.persist_sessions = persist_sessions
+        self.session_store = session_store or SessionStore(sessions_dir)
         self._backend_factory = backend_factory
         self._discover_fn = discover_fn
 
@@ -325,15 +386,62 @@ class InteractiveSession:
         self.workspace: Workspace | None = self._init_workspace(self.repo_dir)
         self.verify_cmd: str | None = None
         self._auto_detected_verify = False
-        self._resolve_verify_cmd(self.repo_dir, cli_override=cli_verify_override)
+
+        set_fp = getattr(self.prompter, "set_file_provider", None)
+        if callable(set_fp):
+            set_fp(self._list_completion_files)
 
         self.statuses: dict[BackendName, BackendStatus] = {}
         self._backend: Backend | None = None
         self._backend_key: tuple[BackendName, str, str] | None = None
 
-        self.turns: list[TurnSummary] = []
-        self._undo_stack: list[TurnSummary] = []
+        self._undo_stack: list[ChatTurn] = []
+        self._undo_checkpoints: dict[int, WorkspaceCheckpoint] = {}
         self.session_touched_files: set[str] = set()
+        self.session = ChatSession(repo_dir=str(self.repo_dir))
+        if resume:
+            latest = self.session_store.latest_for_repo(self.repo_dir)
+            if latest is not None:
+                self._activate_session(latest, announce=False)
+        self._resolve_verify_cmd(self.repo_dir, cli_override=cli_verify_override)
+
+    @property
+    def turns(self) -> list[ChatTurn]:
+        return self.session.turns
+
+    def _save_session(self, *, force: bool = False) -> None:
+        if not self.persist_sessions:
+            return
+        if not force and not self.session.turns and not self.session.custom_title:
+            return
+        self.session.pending_files = self._pending_session_files()
+        try:
+            self.session_store.save(self.session)
+        except OSError:
+            pass
+
+    def _activate_session(self, session: ChatSession, *, announce: bool = True) -> None:
+        self.session = session
+        self._undo_stack.clear()
+        self._undo_checkpoints.clear()
+        self.session_touched_files = set(session.pending_files)
+        self._resolve_verify_cmd(self.repo_dir)
+        if announce:
+            verify_note = self.verify_cmd or "off"
+            self.console.print(
+                f"[green]✓[/green] Active session: [bold]{session.title}[/bold] "
+                f"[dim]({len(session.turns)} turn(s) · verify={verify_note} · "
+                f"{session.session_id})[/dim]"
+            )
+            if session.stashed_label:
+                self.console.print(
+                    f"[dim]  Note: earlier changes were stashed as '{session.stashed_label}' "
+                    "(use `git stash list` / `git stash pop` if you want them back).[/dim]"
+                )
+
+    def _maybe_auto_title(self, instruction: str) -> None:
+        if not self.session.custom_title and self.session.title == "Untitled":
+            self.session.title = derive_session_title(instruction)
 
     def _init_workspace(self, path: Path) -> Workspace | None:
         if not path.is_dir():
@@ -341,15 +449,33 @@ class InteractiveSession:
         ws = Workspace(path)
         return ws if ws.is_git_repo() else None
 
+    def _list_completion_files(self) -> list[str]:
+        if self.workspace is None:
+            return []
+        try:
+            return [
+                p.relative_to(self.workspace.root).as_posix()
+                for p in _list_repo_files(self.workspace, max_files=500)
+            ]
+        except Exception:
+            return []
+
     def _resolve_verify_cmd(
         self,
         repo_dir: Path,
         *,
         cli_override: str | None = None,
     ) -> None:
-        """Resolve verify command strictly for `repo_dir` without leaking across repos."""
+        """Resolve verify command with precedence: CLI -> session -> repo default -> auto-detect."""
         if cli_override is not None:
-            self.verify_cmd = cli_override.strip() or None
+            cmd = cli_override.strip() or None
+            self.verify_cmd = cmd
+            self.session.has_verify_override = True
+            self.session.verify_cmd = cmd
+            self._auto_detected_verify = False
+            return
+        if self.session.has_verify_override:
+            self.verify_cmd = self.session.verify_cmd
             self._auto_detected_verify = False
             return
         has_saved, saved_cmd = self.config.get_repo_verify_cmd(repo_dir)
@@ -427,9 +553,20 @@ class InteractiveSession:
 
     def _rebuild_session_touched_files(self) -> None:
         rebuilt: set[str] = set()
+        for turn in self.session.turns:
+            if turn.review_decision == "kept":
+                rebuilt.update(turn.files_touched)
         for turn in self._undo_stack:
             rebuilt.update(turn.files_touched)
         self.session_touched_files = rebuilt
+
+    def _prompt_label(self) -> str:
+        if self.session.title and self.session.title != "Untitled":
+            short = self.session.title
+            if len(short) > 22:
+                short = short[:19].rstrip() + "..."
+            return f"codeit [{short}] ❯ "
+        return "codeit ❯ "
 
     def _toolbar_text(self) -> str:
         model_label = f"{self.config.backend}/{self.config.model or '(none)'}"
@@ -441,7 +578,10 @@ class InteractiveSession:
         else:
             repo_part = f"{self.repo_dir.name} (not a git repo)"
         verify_part = f"verify: {self.verify_cmd}" if self.verify_cmd else "verify: off"
-        parts = [model_label, self.config.mode, verify_part, repo_part]
+        session_part = f"chat: {self.session.title}"
+        if len(session_part) > 28:
+            session_part = session_part[:25].rstrip() + "..."
+        parts = [model_label, self.config.mode, verify_part, repo_part, session_part]
         pending = self._pending_session_files()
         if pending:
             parts.append(f"{len(pending)} pending file(s)")
@@ -489,10 +629,16 @@ class InteractiveSession:
                 f"retrieval={ret_label} · verify={verify_label}"
             ),
         )
+        saved_for_repo = self.session_store.list_sessions(repo_dir=self.repo_dir)
+        sess_note = f"{self.session.title} ({len(self.session.turns)} turn(s))"
+        if saved_for_repo:
+            sess_note += f" · {len(saved_for_repo)} saved — /sessions"
+        grid.add_row("Session", Text(sess_note, style="white"))
         grid.add_row(
             "Commands",
             Text(
-                "/model · /settings · /diff · /commit · /undo · /trace · /help · /exit",
+                "/ask · /model · /settings · /sessions · /new · /history · "
+                "/diff · /commit · /undo · /help",
                 style="dim",
             ),
         )
@@ -688,13 +834,16 @@ class InteractiveSession:
                     self.config.retrieval = val
             elif choice == "verify":
                 entered = self.prompter.prompt_text(
-                    "Verify command for this repo (blank to disable): ",
+                    "Verify command for this chat (blank to disable): ",
                     default=self.verify_cmd or "",
                 )
                 if entered is not None:
                     self.verify_cmd = entered.strip() or None
                     self._auto_detected_verify = False
+                    self.session.has_verify_override = True
+                    self.session.verify_cmd = self.verify_cmd
                     self.config.set_repo_verify_cmd(self.repo_dir, self.verify_cmd)
+                    self._save_session()
             elif choice == "verify_on":
                 val = self.prompter.select(
                     "When to run verification:",
@@ -758,14 +907,20 @@ class InteractiveSession:
         if cleaned.lower() in ("off", "none", "disable"):
             self.verify_cmd = None
             self._auto_detected_verify = False
+            self.session.has_verify_override = True
+            self.session.verify_cmd = None
             self.config.set_repo_verify_cmd(self.repo_dir, None)
             self._save_config()
-            self.console.print("[green]✓[/green] Verification disabled for this repository.")
+            self._save_session()
+            self.console.print("[green]✓[/green] Verification disabled for this chat.")
             return
         self.verify_cmd = cleaned
         self._auto_detected_verify = False
+        self.session.has_verify_override = True
+        self.session.verify_cmd = cleaned
         self.config.set_repo_verify_cmd(self.repo_dir, cleaned)
         self._save_config()
+        self._save_session()
         self.console.print(f"[green]✓[/green] Verification command set to [cyan]{cleaned}[/cyan]")
 
     def _cmd_diff(self) -> None:
@@ -799,19 +954,22 @@ class InteractiveSession:
             return
         if not self._undo_stack:
             self.console.print(
-                "[dim]Nothing to undo (no kept uncommitted turns in this session).[/dim]"
+                "[dim]Nothing to undo (no kept uncommitted turns with a live checkpoint "
+                "in this session).[/dim]"
             )
             return
         last_turn = self._undo_stack.pop()
-        if last_turn.checkpoint_before is None:
+        cp = self._undo_checkpoints.pop(last_turn.turn_index, None)
+        if cp is None:
             self.console.print("[yellow]Cannot undo: checkpoint missing for last turn.[/yellow]")
             return
         self.workspace.restore_checkpoint(
-            last_turn.checkpoint_before,
+            cp,
             preserve_prefixes=self._trace_ignore_prefixes(),
         )
         last_turn.review_decision = "reverted"
         self._rebuild_session_touched_files()
+        self._save_session()
         reverted_files = ", ".join(last_turn.files_touched) or "no files"
         self.console.print(
             f"[green]✓[/green] Reverted Turn {last_turn.turn_index} ({reverted_files})."
@@ -854,6 +1012,190 @@ class InteractiveSession:
             table.add_row(str(s.step + 1), act, ok_str, ptok, ctok, ttft, tps)
         self.console.print(table)
 
+    def _guard_session_switch(self, action_desc: str) -> bool:
+        """Protect pending uncommitted changes before switching chats or repos."""
+        pending = self._pending_session_files()
+        if not pending or self.workspace is None:
+            return True
+
+        choice = self.prompter.select(
+            f"Current chat has {len(pending)} uncommitted session file(s) before {action_desc}:",
+            [
+                ("commit", f"Commit {len(pending)} pending file(s) first"),
+                ("stash", f"Stash {len(pending)} pending file(s) for this chat"),
+                ("keep", "Keep dirty working tree & switch anyway"),
+                ("cancel", "Cancel"),
+            ],
+            default="commit",
+        )
+        if choice is None or choice == "cancel":
+            return False
+        if choice == "commit":
+            last_trace = self.turns[-1].trace_path if self.turns else None
+            committed, _, _ = self._run_commit_flow(
+                instruction=self._pending_instructions(),
+                trace_path=last_trace,
+            )
+            return committed
+        if choice == "stash":
+            label = f"codeit:{self.session.session_id} {self.session.title}"
+            ok, detail = self.workspace.stash_paths(label, paths=pending)
+            if not ok:
+                self.console.print(f"[red]Git stash failed:[/red] {detail}")
+                return False
+            self.session.stashed_label = label
+            self.session_touched_files.clear()
+            self._undo_stack.clear()
+            self._undo_checkpoints.clear()
+            self._save_session(force=bool(self.session.turns or self.session.custom_title))
+            self.console.print(f"[green]✓ Stashed[/green] [dim]{detail}[/dim]")
+            return True
+        # `keep`: persist current session with its pending_files intact and switch.
+        self._save_session()
+        return True
+
+    def _cmd_new(self, arg: str = "") -> None:
+        if not self._guard_session_switch("starting a new chat"):
+            return
+        self._save_session()
+        title = arg.strip()
+        fresh = ChatSession(
+            repo_dir=str(self.repo_dir),
+            title=title or "Untitled",
+            custom_title=bool(title),
+        )
+        self._activate_session(fresh, announce=False)
+        if fresh.custom_title:
+            self._save_session(force=True)
+        self.console.print(
+            f"[green]✓[/green] Started new chat: [bold]{fresh.title}[/bold] "
+            f"[dim]({fresh.session_id})[/dim]"
+        )
+
+    def _cmd_rename(self, arg: str = "") -> None:
+        new_title = arg.strip()
+        if not new_title:
+            entered = self.prompter.prompt_text("New session title: ", default=self.session.title)
+            if not entered or not entered.strip():
+                return
+            new_title = entered.strip()
+        self.session.title = new_title
+        self.session.custom_title = True
+        self._save_session(force=True)
+        self.console.print(f"[green]✓[/green] Renamed chat to [bold]{new_title}[/bold]")
+
+    def _cmd_history(self) -> None:
+        if not self.turns:
+            self.console.print(
+                f"[dim]No turns yet in chat '{self.session.title}' "
+                f"({self.session.session_id}).[/dim]"
+            )
+            return
+        table = Table(
+            title=f"Chat History — {self.session.title} ({self.session.session_id})",
+            box=box.SIMPLE,
+            header_style="bold cyan",
+        )
+        table.add_column("#", justify="right", style="dim")
+        table.add_column("Kind", no_wrap=True)
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Outcome", no_wrap=True)
+        table.add_column("Prompt", overflow="fold")
+        table.add_column("Trace", style="dim", no_wrap=True)
+        for t in self.turns:
+            kind_str = "[cyan]ask[/cyan]" if t.kind == "ask" else "[magenta]edit[/magenta]"
+            status_str = (
+                f"[green]{t.status}[/green]" if t.status == "ok" else f"[yellow]{t.status}[/yellow]"
+            )
+            if t.kind == "ask":
+                outcome = "answered" if t.status == "ok" else t.status
+            elif t.commit_sha:
+                outcome = f"commit {t.commit_sha}"
+            else:
+                outcome = t.review_decision
+            prompt_short = " ".join(t.instruction.split())
+            if len(prompt_short) > 68:
+                prompt_short = prompt_short[:65] + "..."
+            table.add_row(
+                str(t.turn_index),
+                kind_str,
+                status_str,
+                outcome,
+                prompt_short,
+                t.trace_path.name,
+            )
+        self.console.print(table)
+
+    def _cmd_sessions(self) -> None:
+        while True:
+            self._save_session()
+            saved = self.session_store.list_sessions(repo_dir=self.repo_dir)
+            options: list[tuple[str, str]] = []
+            for s in saved:
+                is_active = s.session_id == self.session.session_id
+                dot = "●" if is_active else "○"
+                meta: list[str] = [f"{len(s.turns)} turn(s)"]
+                stamp = _short_timestamp(s.updated_at)
+                if stamp:
+                    meta.append(stamp)
+                if s.pending_files:
+                    meta.append(f"{len(s.pending_files)} pending")
+                if is_active:
+                    meta.append("active")
+                options.append((f"switch:{s.session_id}", f"{dot} {s.title}  [{' · '.join(meta)}]"))
+            options.append(("__new__", "+ New chat session..."))
+            options.append(("__rename__", "Rename current chat..."))
+            if saved:
+                options.append(("__delete__", "Delete a saved chat..."))
+            options.append(("__cancel__", "Cancel"))
+
+            default_val = (
+                f"switch:{self.session.session_id}"
+                if any(s.session_id == self.session.session_id for s in saved)
+                else "__cancel__"
+            )
+            picked = self.prompter.select("Chat sessions:", options, default=default_val)
+            if picked is None or picked == "__cancel__":
+                return
+            if picked == "__new__":
+                entered = self.prompter.prompt_text("New chat title (blank for auto): ", default="")
+                if entered is not None:
+                    self._cmd_new(entered)
+                return
+            if picked == "__rename__":
+                self._cmd_rename("")
+                continue
+            if picked == "__delete__":
+                del_opts: list[tuple[str, str]] = [
+                    (
+                        s.session_id,
+                        f"{s.title} ({len(s.turns)} turn(s) · {s.session_id})",
+                    )
+                    for s in saved
+                ]
+                del_opts.append(("__back__", "← Back"))
+                target_id = self.prompter.select("Delete which chat?", del_opts, default="__back__")
+                if target_id and target_id != "__back__":
+                    self.session_store.delete(target_id)
+                    self.console.print(f"[green]✓[/green] Deleted session [dim]{target_id}[/dim].")
+                    if target_id == self.session.session_id:
+                        fresh = ChatSession(repo_dir=str(self.repo_dir))
+                        self._activate_session(fresh, announce=True)
+                continue
+            if picked.startswith("switch:"):
+                target_id = picked.removeprefix("switch:")
+                if target_id == self.session.session_id:
+                    self.console.print("[dim]Already in this chat session.[/dim]")
+                    return
+                if not self._guard_session_switch("switching chats"):
+                    return
+                loaded = self.session_store.load(target_id)
+                if loaded is None:
+                    self.console.print(f"[red]Could not load session:[/red] {target_id}")
+                    continue
+                self._activate_session(loaded, announce=True)
+                return
+
     def _cmd_repo(self, arg: str) -> None:
         raw = arg.strip()
         if not raw:
@@ -868,26 +1210,20 @@ class InteractiveSession:
         if ws is None:
             self.console.print(f"[red]Not a valid git repository:[/red] {candidate}")
             return
-        pending = self._pending_session_files()
-        if pending:
-            proceed = self.prompter.select(
-                f"Current repo has {len(pending)} uncommitted session file(s). Switch anyway?",
-                [("yes", "Yes — switch repo"), ("no", "Cancel")],
-                default="no",
-            )
-            if proceed != "yes":
-                return
+        if not self._guard_session_switch("switching repositories"):
+            return
+        self._save_session()
         self.repo_dir = candidate
         self.workspace = ws
-        self.turns.clear()
-        self._undo_stack.clear()
-        self.session_touched_files.clear()
         self._resolve_verify_cmd(self.repo_dir)
+        self._activate_session(ChatSession(repo_dir=str(self.repo_dir)), announce=False)
         self.console.print(f"[green]✓[/green] Switched repository to [bold]{self.repo_dir}[/bold]")
 
-    def _pending_instructions(self, current_turn: TurnSummary | None = None) -> str:
-        """Combine instructions from all uncommitted kept turns (plus `current_turn`)."""
-        turns: list[TurnSummary] = list(self._undo_stack)
+    def _pending_instructions(self, current_turn: ChatTurn | None = None) -> str:
+        """Combine instructions from all uncommitted kept edit turns (plus `current_turn`)."""
+        turns: list[ChatTurn] = [
+            t for t in self.session.turns if t.kind == "edit" and t.review_decision == "kept"
+        ]
         if current_turn is not None and current_turn not in turns:
             turns.append(current_turn)
         instructions = [t.instruction.strip() for t in turns if t.instruction.strip()]
@@ -1080,21 +1416,29 @@ class InteractiveSession:
                         staged_files=pending,
                     ),
                 )
-            for kept in self._undo_stack:
-                kept.review_decision = "committed"
-                kept.commit_sha = sha_or_err
-                kept.commit_subject = final_subject
+            for turn in self.session.turns:
+                if turn.kind == "edit" and turn.review_decision == "kept":
+                    turn.review_decision = "committed"
+                    turn.commit_sha = sha_or_err
+                    turn.commit_subject = final_subject
             self.session_touched_files.clear()
             self._undo_stack.clear()
+            self._undo_checkpoints.clear()
+            self.session.pending_files = []
+            self._save_session()
             self.console.print(
                 f"[green]✓ Committed[/green] [bold cyan]{sha_or_err}[/bold cyan] {final_subject}"
             )
             return True, sha_or_err, final_subject
 
-    def _post_task_review(self, turn: TurnSummary) -> None:
-        if self.workspace is None or turn.checkpoint_before is None:
+    def _post_task_review(
+        self,
+        turn: ChatTurn,
+        checkpoint_before: WorkspaceCheckpoint,
+    ) -> None:
+        if self.workspace is None:
             return
-        task_diff = self.workspace.diff_from_checkpoint(turn.checkpoint_before)
+        task_diff = self.workspace.diff_from_checkpoint(checkpoint_before)
         if task_diff.strip():
             self.console.print(
                 Panel(
@@ -1111,7 +1455,10 @@ class InteractiveSession:
             )
 
         pending_files = self._pending_session_files()
-        total_pending_turns = len(self._undo_stack) + 1
+        prior_kept = sum(
+            1 for t in self.session.turns if t.kind == "edit" and t.review_decision == "kept"
+        )
+        total_pending_turns = prior_kept + 1
         if total_pending_turns > 1:
             commit_label = (
                 f"Commit all pending changes ({len(pending_files)} file(s), "
@@ -1137,7 +1484,7 @@ class InteractiveSession:
                 full_diff = (
                     self.workspace.diff_paths_against_head(pending_files)
                     if total_pending_turns > 1 and pending_files
-                    else self.workspace.diff_from_checkpoint(turn.checkpoint_before)
+                    else self.workspace.diff_from_checkpoint(checkpoint_before)
                 )
                 if full_diff.strip():
                     self.console.print(render_diff_text(full_diff, max_lines=500))
@@ -1147,11 +1494,12 @@ class InteractiveSession:
 
             if decision == "revert":
                 self.workspace.restore_checkpoint(
-                    turn.checkpoint_before,
+                    checkpoint_before,
                     preserve_prefixes=self._trace_ignore_prefixes(),
                 )
                 turn.review_decision = "reverted"
                 self._rebuild_session_touched_files()
+                self._save_session()
                 self.console.print(f"[yellow]↺ Reverted Turn {turn.turn_index} changes.[/yellow]")
                 return
 
@@ -1164,11 +1512,14 @@ class InteractiveSession:
                     turn.review_decision = "committed"
                     turn.commit_sha = sha
                     turn.commit_subject = subj
+                    self._save_session()
                     return
                 # User declined commit inside confirmation menu -> keep uncommitted.
                 turn.review_decision = "kept"
                 self._undo_stack.append(turn)
+                self._undo_checkpoints[turn.turn_index] = checkpoint_before
                 self._rebuild_session_touched_files()
+                self._save_session()
                 n_pending = len(self._pending_session_files())
                 self.console.print(
                     f"[dim]Changes kept uncommitted ({n_pending} pending file(s) · "
@@ -1179,7 +1530,9 @@ class InteractiveSession:
             # Default (`keep` or Ctrl-C on review menu): keep changes uncommitted.
             turn.review_decision = "kept"
             self._undo_stack.append(turn)
+            self._undo_checkpoints[turn.turn_index] = checkpoint_before
             self._rebuild_session_touched_files()
+            self._save_session()
             n_pending = len(self._pending_session_files())
             self.console.print(
                 f"[dim]Changes kept uncommitted ({n_pending} pending file(s) · "
@@ -1187,7 +1540,48 @@ class InteractiveSession:
             )
             return
 
-    def _run_instruction(self, instruction: str) -> None:
+    def _build_ask_context(self) -> str | None:
+        """Assemble compact Turn-0 history + pending diff context for read-only `/ask`."""
+        parts: list[str] = []
+        history = format_session_history(self.turns)
+        if history:
+            parts.append(history)
+        if self.workspace is not None:
+            pending = self._pending_session_files()
+            if pending:
+                diff_text = self.workspace.diff_paths_against_head(pending)
+                if diff_text.strip():
+                    snippet = truncate_head_tail(diff_text.strip(), max_chars=900)
+                    parts.append(f"[Current Uncommitted Session Diff]\n{snippet}")
+        return "\n\n".join(parts) if parts else None
+
+    def _warm_backend_if_cold(self, backend: Backend) -> None:
+        """Show a brief spinner when preloading a cold Ollama model before Turn 0."""
+        if self.config.max_context_tokens is not None or self.config.backend != "ollama":
+            return
+        probe = getattr(backend, "probe_context_length", None)
+        if not callable(probe):
+            return
+        # Quick non-warming check first: if already loaded or Modelfile has num_ctx, return fast.
+        if probe(allow_warmup=False) is not None:
+            return
+        if self.console.is_terminal:
+            with self.console.status(
+                f"  Loading {self.config.backend}/{self.config.model} & probing context window...",
+                spinner="dots",
+            ):
+                probe(allow_warmup=True)
+        else:
+            probe(allow_warmup=True)
+
+    def _cmd_ask(self, arg: str) -> None:
+        question = arg.strip()
+        if not question:
+            entered = self.prompter.prompt_text("Ask (read-only): ", default="")
+            if not entered or not entered.strip():
+                return
+            question = entered.strip()
+
         if self.workspace is None:
             self.console.print(
                 "[yellow]Not inside a git repository. Use /repo <path> first.[/yellow]"
@@ -1201,14 +1595,111 @@ class InteractiveSession:
             if backend is None:
                 return
 
-        checkpoint = self.workspace.create_checkpoint()
+        question = normalize_at_file_mentions(question, self.workspace)
+        budget = BudgetConfig(
+            max_steps=self.config.max_steps,
+            max_edit_retries=self.config.max_edit_retries,
+            max_context_tokens=self.config.max_context_tokens or DEFAULT_MAX_CONTEXT_TOKENS,
+        )
+        self._warm_backend_if_cold(backend)
+        turn_index = len(self.turns) + 1
+        ask_context = self._build_ask_context()
+        sink = RichLoopUI(console=self.console)
+
+        trace_path = run_model_loop(
+            question,
+            self.trace_dir,
+            backend,
+            repo_dir=self.repo_dir,
+            retrieval=self.config.retrieval,
+            constrain=self.config.constrain,
+            stream=self.config.stream,
+            auto_context_limit=(self.config.max_context_tokens is None),
+            sink=sink,
+            max_steps=self.config.max_steps,
+            budget=budget,
+            read_only=True,
+            session_context=ask_context,
+            config_extra={
+                "interactive": True,
+                "session_id": self.session.session_id,
+                "session_turn": turn_index,
+                "turn_kind": "ask",
+            },
+        )
+
+        status, answer, _ = _extract_trace_outcome(trace_path)
+        turn = ChatTurn(
+            turn_index=turn_index,
+            kind="ask",
+            instruction=question,
+            status=status,
+            summary=answer,
+            trace_path=trace_path,
+            review_decision="none",
+        )
+        self.turns.append(turn)
+        self._maybe_auto_title(question)
+        self._save_session()
+
+        self._render_ask_answer(status, answer, already_rendered=sink.answer_rendered)
+
+    def _render_ask_answer(
+        self,
+        status: str,
+        answer: str,
+        *,
+        already_rendered: bool = False,
+    ) -> None:
+        if already_rendered:
+            return
+        if status == "ok" and answer:
+            self.console.print(
+                Panel(
+                    Markdown(answer),
+                    title="[bold cyan]Answer[/bold cyan]",
+                    title_align="left",
+                    border_style="cyan",
+                    box=box.ROUNDED,
+                    padding=(0, 1),
+                )
+            )
+        elif status == "ok":
+            self.console.print("[dim]Question completed without an answer summary.[/dim]")
+
+    def _run_instruction(self, instruction: str) -> None:
+        if self.workspace is None:
+            self.console.print(
+                "[yellow]Not inside a git repository. Use /repo <path> first.[/yellow]"
+            )
+            return
+        instruction = normalize_at_file_mentions(instruction, self.workspace)
+        backend = self._get_active_backend()
+        if backend is None:
+            self.console.print("[yellow]No model selected. Opening /model...[/yellow]")
+            self._cmd_model()
+            backend = self._get_active_backend()
+            if backend is None:
+                return
+
+        # Pre-check zero-latency heuristic routing for `ask` so auto-routed questions
+        # also receive `[Current Uncommitted Session Diff]` without creating a needless checkpoint.
+        pre_routed_ask = False
+        if self.config.mode == "routed" and self.config.router_backend == "heuristic":
+            decision = route_heuristic(instruction)
+            pre_routed_ask = decision.profile == "ask" and decision.confidence >= ASK_MIN_CONFIDENCE
+
+        checkpoint = None if pre_routed_ask else self.workspace.create_checkpoint()
         verify_argv = shlex.split(self.verify_cmd) if self.verify_cmd else None
         budget = BudgetConfig(
             max_steps=self.config.max_steps,
             max_edit_retries=self.config.max_edit_retries,
             max_context_tokens=self.config.max_context_tokens or DEFAULT_MAX_CONTEXT_TOKENS,
         )
-        session_context = format_session_history(self.turns)
+        self._warm_backend_if_cold(backend)
+        session_context = (
+            self._build_ask_context() if pre_routed_ask else format_session_history(self.turns)
+        )
         turn_index = len(self.turns) + 1
         sink = RichLoopUI(console=self.console)
 
@@ -1233,33 +1724,59 @@ class InteractiveSession:
             revert_on_failure=True,
             checkpoint=checkpoint,
             session_context=session_context,
-            config_extra={"interactive": True, "session_turn": turn_index},
+            config_extra={
+                "interactive": True,
+                "session_id": self.session.session_id,
+                "session_turn": turn_index,
+                "turn_kind": "ask" if pre_routed_ask else "edit",
+            },
         )
 
-        status, summary = _extract_trace_outcome(trace_path)
+        status, summary, was_read_only = _extract_trace_outcome(trace_path)
+        if was_read_only:
+            turn = ChatTurn(
+                turn_index=turn_index,
+                kind="ask",
+                instruction=instruction,
+                status=status,
+                summary=summary,
+                trace_path=trace_path,
+                review_decision="none",
+            )
+            self.turns.append(turn)
+            self._maybe_auto_title(instruction)
+            self._save_session()
+            self._render_ask_answer(status, summary, already_rendered=sink.answer_rendered)
+            return
+
+        assert checkpoint is not None
         task_files = self.workspace.changed_files_since(
             checkpoint,
             ignore_prefixes=self._trace_ignore_prefixes(),
         )
-        turn = TurnSummary(
+        turn = ChatTurn(
             turn_index=turn_index,
+            kind="edit",
             instruction=instruction,
             status=status,
             summary=summary,
             trace_path=trace_path,
             files_touched=task_files,
-            checkpoint_before=checkpoint,
             review_decision="none" if status == "ok" else "reverted",
         )
         self.turns.append(turn)
+        self._maybe_auto_title(instruction)
 
         if status == "ok" and task_files:
             # Temporarily include this task's files so `_run_commit_flow` sees them
             # immediately if the user chooses Commit in the review menu.
             self.session_touched_files.update(task_files)
-            self._post_task_review(turn)
+            self._post_task_review(turn, checkpoint)
         elif status == "ok":
+            self._save_session()
             self.console.print("[dim]Task finished with no file changes.[/dim]")
+        else:
+            self._save_session()
 
     def handle_line(self, raw_line: str) -> bool:
         """Process one user input line. Returns `False` when the user asks to exit."""
@@ -1274,6 +1791,8 @@ class InteractiveSession:
                 return False
             if cmd == "/help":
                 self._print_help()
+            elif cmd == "/ask":
+                self._cmd_ask(arg)
             elif cmd == "/model":
                 self._cmd_model()
             elif cmd == "/settings":
@@ -1290,6 +1809,14 @@ class InteractiveSession:
                 )
             elif cmd == "/undo":
                 self._cmd_undo()
+            elif cmd == "/sessions":
+                self._cmd_sessions()
+            elif cmd == "/new":
+                self._cmd_new(arg)
+            elif cmd == "/rename":
+                self._cmd_rename(arg)
+            elif cmd == "/history":
+                self._cmd_history()
             elif cmd == "/trace":
                 self._cmd_trace()
             elif cmd == "/repo":
@@ -1309,12 +1836,15 @@ class InteractiveSession:
             self._auto_select_initial_model()
             self._print_banner()
             while True:
-                line = self.prompter.read_input("codeit ❯ ", toolbar_text=self._toolbar_text())
+                line = self.prompter.read_input(
+                    self._prompt_label(), toolbar_text=self._toolbar_text()
+                )
                 if line is None:
                     break
                 if not self.handle_line(line):
                     break
         finally:
+            self._save_session()
             self._close_backend()
         return 0
 
@@ -1323,6 +1853,8 @@ def run_interactive_session(
     *,
     repo_dir: Path | None = None,
     trace_dir: Path | None = None,
+    sessions_dir: Path | None = None,
+    resume: bool = False,
     backend: BackendName | None = None,
     model: str | None = None,
     base_url: str | None = None,
@@ -1333,6 +1865,8 @@ def run_interactive_session(
     session = InteractiveSession(
         repo_dir=repo_dir,
         trace_dir=trace_dir or DEFAULT_INTERACTIVE_TRACE_DIR,
+        sessions_dir=sessions_dir or DEFAULT_SESSIONS_DIR,
+        resume=resume,
         console=console,
         prompter=prompter,
         cli_backend_override=backend,

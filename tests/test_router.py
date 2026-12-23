@@ -89,8 +89,38 @@ def _mock_backend(
 def test_all_specialist_prompt_templates_load() -> None:
     for preset in ROUTE_PRESETS.values():
         rendered = load_prompt(preset.prompt_version, edit_file_spec="EDIT_SPEC")
-        assert "EDIT_SPEC" in rendered
         assert "{edit_file_spec}" not in rendered
+        if preset.read_only:
+            assert "EDIT_SPEC" not in rendered
+        else:
+            assert "EDIT_SPEC" in rendered
+
+
+def test_heuristic_router_routes_read_only_questions_and_vetoes_edit_verbs() -> None:
+    # Pure read-only questions -> `ask` with high confidence.
+    for q in (
+        "can you explain what is happening in main.py",
+        "What does TaskStore.complete() do?",
+        "Why does main.py crash?",
+        "Summarize the uncommitted changes",
+        "Where is resolve_route called?",
+    ):
+        resolved = resolve_route(q, mode="routed")
+        assert resolved.decision.profile == "ask", f"expected ask for {q!r}, got {resolved}"
+        assert resolved.read_only is True
+        assert resolved.prompt_version == "ask_v1"
+
+    # Polite questions or descriptions containing edit verbs must NEVER route to `ask`.
+    for edit_prompt in (
+        "Can you fix the bug in main.py?",
+        "Add a docstring explaining what dot() does in vec.py",
+        "Why does main.py crash? Fix it.",
+        "Could you rename load_cfg to load_config?",
+        "Update stats.py?",
+    ):
+        resolved = resolve_route(edit_prompt, mode="routed")
+        assert resolved.decision.profile != "ask", f"false positive ask on {edit_prompt!r}"
+        assert resolved.read_only is False
 
 
 def test_heuristic_router_matches_all_15_benchmark_tasks() -> None:

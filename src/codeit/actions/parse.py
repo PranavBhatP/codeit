@@ -26,9 +26,14 @@ ParsePath = Literal["constrained", "unconstrained", "fallback", "failed"]
 _JSON_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
 
 
-def _try_strict(text: str, edit_strategy: EditStrategyName) -> Action | None:
+def _try_strict(
+    text: str,
+    edit_strategy: EditStrategyName,
+    *,
+    read_only: bool = False,
+) -> Action | None:
     try:
-        return parse_action_strict(text, edit_strategy=edit_strategy)
+        return parse_action_strict(text, edit_strategy=edit_strategy, read_only=read_only)
     except (ValidationError, json.JSONDecodeError, ValueError):
         return None
 
@@ -48,6 +53,7 @@ def parse_action(
     *,
     schema_constrained: bool,
     edit_strategy: EditStrategyName = DEFAULT_EDIT_STRATEGY,
+    read_only: bool = False,
 ) -> tuple[Action | None, ParsePath]:
     """Parse model text into an Action.
 
@@ -58,7 +64,7 @@ def parse_action(
     if not text or not text.strip():
         return None, "failed"
 
-    action = _try_strict(text.strip(), edit_strategy)
+    action = _try_strict(text.strip(), edit_strategy, read_only=read_only)
     if action is not None:
         return action, "constrained" if schema_constrained else "unconstrained"
 
@@ -66,7 +72,7 @@ def parse_action(
     if extracted is None:
         return None, "failed"
 
-    action = _try_strict(extracted, edit_strategy)
+    action = _try_strict(extracted, edit_strategy, read_only=read_only)
     if action is not None:
         return action, "fallback"
 

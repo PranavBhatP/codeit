@@ -28,6 +28,7 @@ class Backend(Protocol):
         schema: dict[str, Any] | None = None,
         *,
         temperature: float = 0.0,
+        frequency_penalty: float | None = None,
         max_tokens: int = 512,
         stream: bool = True,
         on_token: Callable[[str], None] | None = None,
@@ -101,7 +102,12 @@ class OpenAICompatBackend:
     def _apply_schema(self, body: dict[str, Any], schema: dict[str, Any]) -> None:
         raise NotImplementedError
 
-    def probe_context_length(self, *, timeout_s: float = 2.0) -> tuple[int, str] | None:
+    def probe_context_length(
+        self,
+        *,
+        timeout_s: float = 2.0,
+        allow_warmup: bool = False,
+    ) -> tuple[int, str] | None:
         """Best-effort query for the server's allocated runtime context length.
 
         Returns `(context_tokens, source_label)` or `None` if unavailable. Never raises
@@ -115,6 +121,7 @@ class OpenAICompatBackend:
         schema: dict[str, Any] | None = None,
         *,
         temperature: float = 0.0,
+        frequency_penalty: float | None = None,
         max_tokens: int = 512,
         stream: bool = True,
         on_token: Callable[[str], None] | None = None,
@@ -127,6 +134,8 @@ class OpenAICompatBackend:
             "max_tokens": max_tokens,
             "stream": stream,
         }
+        if frequency_penalty is not None:
+            body["frequency_penalty"] = frequency_penalty
         if stream:
             body["stream_options"] = {"include_usage": True}
         if schema is not None:

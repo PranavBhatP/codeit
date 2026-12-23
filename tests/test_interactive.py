@@ -203,6 +203,7 @@ def test_interactive_multi_turn_keep_then_commit_stages_only_session_files(
     session = InteractiveSession(
         repo_dir=repo,
         trace_dir=traces,
+        sessions_dir=tmp_path / "sessions",
         config=UserConfig(mode="routed"),
         config_path=cfg_path,
         console=console,
@@ -280,6 +281,7 @@ def test_failed_second_turn_and_ctrl_c_preserve_first_turn_edits(tmp_path: Path)
     session = InteractiveSession(
         repo_dir=repo,
         trace_dir=traces,
+        sessions_dir=tmp_path / "sessions",
         config=UserConfig(mode="direct", edit_strategy="whole_file"),
         config_path=tmp_path / "cfg.json",
         persist_config=False,
@@ -317,6 +319,7 @@ def test_model_and_settings_menus_persist_user_config(tmp_path: Path) -> None:
     session = InteractiveSession(
         repo_dir=repo,
         trace_dir=tmp_path / "traces",
+        sessions_dir=tmp_path / "sessions",
         config=UserConfig(),
         config_path=cfg_path,
         persist_config=True,
@@ -345,6 +348,7 @@ def test_verify_cmd_is_scoped_per_repo_and_does_not_leak(tmp_path: Path) -> None
     s_a = InteractiveSession(
         repo_dir=repo_a,
         trace_dir=tmp_path / "traces",
+        sessions_dir=tmp_path / "sessions",
         config_path=cfg_path,
         persist_config=True,
         console=Console(record=True, force_terminal=False, width=100),
@@ -359,6 +363,7 @@ def test_verify_cmd_is_scoped_per_repo_and_does_not_leak(tmp_path: Path) -> None
     s_b = InteractiveSession(
         repo_dir=repo_b,
         trace_dir=tmp_path / "traces",
+        sessions_dir=tmp_path / "sessions",
         config_path=cfg_path,
         persist_config=True,
         console=Console(record=True, force_terminal=False, width=100),
@@ -387,6 +392,7 @@ def test_in_repo_trace_dir_survives_rollback_on_failure(tmp_path: Path) -> None:
     session = InteractiveSession(
         repo_dir=repo,
         trace_dir=in_repo_traces,
+        sessions_dir=tmp_path / "sessions",
         config=UserConfig(mode="direct", edit_strategy="whole_file"),
         config_path=tmp_path / "cfg.json",
         persist_config=False,
@@ -404,3 +410,38 @@ def test_in_repo_trace_dir_survives_rollback_on_failure(tmp_path: Path) -> None:
 
 def test_bare_codeit_non_tty_returns_zero_without_blocking() -> None:
     assert main([]) == 0
+
+
+def test_at_file_completer_and_mention_normalization(tmp_path: Path) -> None:
+    from prompt_toolkit.completion import CompleteEvent
+    from prompt_toolkit.document import Document
+
+    from codeit.tools.workspace import Workspace
+    from codeit.ui.interactive import _InteractiveCompleter, normalize_at_file_mentions
+
+    repo = tmp_path / "repo"
+    _make_repo(repo, {"src/app.py": "x = 1\n", "src/utils.py": "y = 2\n", "README.md": "# hi\n"})
+    ws = Workspace(repo)
+
+    completer = _InteractiveCompleter(
+        file_provider=lambda: ["README.md", "src/app.py", "src/utils.py"]
+    )
+    event = CompleteEvent()
+
+    # Typing `@ap` mid-prompt completes `@src/app.py` (basename match).
+    doc = Document("explain @ap", cursor_position=len("explain @ap"))
+    comps = list(completer.get_completions(doc, event))
+    assert [c.text for c in comps] == ["@src/app.py"]
+
+    # Typing `/se` at start of line still completes slash commands.
+    cmd_doc = Document("/se", cursor_position=3)
+    cmd_comps = list(completer.get_completions(cmd_doc, event))
+    assert any(c.text == "/settings" for c in cmd_comps)
+    assert any(c.text == "/sessions" for c in cmd_comps)
+
+    # Normalizing strips `@` ONLY on real repo files, preserving decorators & emails.
+    raw = "Explain @src/app.py and @dataclass (contact dev@example.com) and @missing.py."
+    cleaned = normalize_at_file_mentions(raw, ws)
+    assert cleaned == (
+        "Explain src/app.py and @dataclass (contact dev@example.com) and @missing.py."
+    )

@@ -32,6 +32,7 @@ class RunStarted:
     max_edit_retries: int
     max_context_tokens: int
     context_limit_source: str = "default"
+    read_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,7 @@ class StepStarted:
     max_context_tokens: int
     prefix_invalidated: bool = False
     evicted_steps: int = 0
+    is_answer: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,7 @@ class StepCompleted:
     max_retries: int
     context_tokens_est: int
     max_context_tokens: int
+    is_answer: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,7 @@ class RunFinished:
     mean_ttft_s: float | None
     mean_decode_tok_s: float | None
     verified: bool | None = None
+    read_only: bool = False
 
 
 @dataclass(frozen=True)
