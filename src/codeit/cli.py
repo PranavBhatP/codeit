@@ -1,4 +1,5 @@
 import argparse
+import os
 import shlex
 import sys
 from collections.abc import Sequence
@@ -27,22 +28,32 @@ from codeit.harness.budget import (
 )
 from codeit.harness.loop import run_model_loop, run_stub_loop
 from codeit.harness.router import DEFAULT_ROUTER_BACKEND, DEFAULT_RUN_MODE
-from codeit.harness.session import DEFAULT_SESSIONS_DIR
+from codeit.harness.session import default_sessions_dir
 from codeit.llm import (
-    DEFAULT_OLLAMA_MODEL,
-    DEFAULT_OLLAMA_URL,
-    DEFAULT_VLLM_MODEL,
-    DEFAULT_VLLM_URL,
     OllamaBackend,
     VllmBackend,
+    default_ollama_model,
+    default_ollama_url,
+    default_vllm_model,
+    default_vllm_url,
 )
 from codeit.ui import RichEvalUI, RichLoopUI
-from codeit.ui.interactive import DEFAULT_INTERACTIVE_TRACE_DIR, run_interactive_session
+from codeit.ui.interactive import default_interactive_trace_dir, run_interactive_session
 
 _EDIT_STRATEGIES = ("search_replace", "udiff", "whole_file")
 _RETRIEVAL_MODES = ("tree_sitter", "grep")
 _RUN_MODES = ("direct", "routed")
 _ROUTER_BACKENDS = ("heuristic", "llm")
+
+
+def default_trace_dir() -> Path:
+    """Resolve default trace output dir from `CODEIT_TRACE_DIR` or `./traces`.
+
+    In containers where `WORKDIR` is a bind-mounted target repo, setting
+    `CODEIT_TRACE_DIR=/state/traces` keeps batch `edit`/`eval` traces out of the repo.
+    """
+    raw = os.environ.get("CODEIT_TRACE_DIR", "").strip()
+    return Path(raw).expanduser() if raw else Path("traces")
 
 
 def _add_backend_args(
@@ -53,7 +64,7 @@ def _add_backend_args(
     auto_context_default: bool = False,
 ) -> None:
     choices = ("stub", "ollama", "vllm") if allow_stub else ("ollama", "vllm")
-    parser.add_argument("--trace-dir", type=Path, default=Path("traces"))
+    parser.add_argument("--trace-dir", type=Path, default=None)
     parser.add_argument(
         "--backend",
         choices=choices,
@@ -177,13 +188,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--trace-dir",
         type=Path,
         default=None,
-        help=f"directory for interactive traces (default: {DEFAULT_INTERACTIVE_TRACE_DIR})",
+        help=f"directory for interactive traces (default: {default_interactive_trace_dir()})",
     )
     chat.add_argument(
         "--sessions-dir",
         type=Path,
         default=None,
-        help=f"directory for saved chat sessions (default: {DEFAULT_SESSIONS_DIR})",
+        help=f"directory for saved chat sessions (default: {default_sessions_dir()})",
     )
     chat.add_argument(
         "--resume",
@@ -277,12 +288,12 @@ def build_parser() -> argparse.ArgumentParser:
 def _make_backend(args: argparse.Namespace) -> OllamaBackend | VllmBackend:
     if args.backend == "ollama":
         return OllamaBackend(
-            model=args.model or DEFAULT_OLLAMA_MODEL,
-            base_url=args.base_url or DEFAULT_OLLAMA_URL,
+            model=args.model or default_ollama_model(),
+            base_url=args.base_url or default_ollama_url(),
         )
     return VllmBackend(
-        model=args.model or DEFAULT_VLLM_MODEL,
-        base_url=args.base_url or DEFAULT_VLLM_URL,
+        model=args.model or default_vllm_model(),
+        base_url=args.base_url or default_vllm_url(),
     )
 
 
@@ -303,8 +314,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             verify_cmd=args.verify,
         )
     if args.command == "edit":
+        trace_dir = args.trace_dir if args.trace_dir is not None else default_trace_dir()
         if args.backend == "stub":
-            print(run_stub_loop(args.instruction, args.trace_dir))
+            print(run_stub_loop(args.instruction, trace_dir))
             return 0
         backend = _make_backend(args)
         verify_argv = shlex.split(args.verify) if args.verify else None
@@ -314,7 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             path = run_model_loop(
                 args.instruction,
-                args.trace_dir,
+                trace_dir,
                 backend,
                 repo_dir=args.repo,
                 mode=args.mode,
@@ -338,6 +350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not use_rich:
             print(path)
     elif args.command == "eval":
+        trace_dir = args.trace_dir if args.trace_dir is not None else default_trace_dir()
         eval_ui = RichEvalUI(plain=args.plain)
         if args.report_from is not None:
             eval_ui.print_report(format_sweep_report(args.report_from))
@@ -347,7 +360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         backend = _make_backend(args)
         try:
             if args.sweep is not None:
-                sweep_dir = args.sweep_dir or default_sweep_dir(args.trace_dir, args.sweep)
+                sweep_dir = args.sweep_dir or default_sweep_dir(trace_dir, args.sweep)
                 if args.sweep == "ablation":
                     eval_ui.start(len(ablation_sweep_points()) * task_count, "Ablation sweep")
                     run_ablation_sweep(
@@ -402,7 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             eval_ui.start(task_count, "Evaluating")
             results = run_eval(
                 backend=backend,
-                trace_dir=args.trace_dir,
+                trace_dir=trace_dir,
                 tasks_dir=args.tasks_dir,
                 task_ids=task_ids,
                 mode=args.mode,

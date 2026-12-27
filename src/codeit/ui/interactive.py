@@ -7,6 +7,7 @@ providing arrow-key menus for model discovery, settings, and post-task git revie
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from collections.abc import Callable, Iterable, Sequence
@@ -34,8 +35,8 @@ from codeit.harness.budget import (
 )
 from codeit.harness.commit import generate_commit_message
 from codeit.harness.config import (
-    DEFAULT_CONFIG_PATH,
     UserConfig,
+    default_config_path,
     detect_default_verify_cmd,
     load_user_config,
     save_user_config,
@@ -45,11 +46,11 @@ from codeit.harness.loop import run_model_loop
 from codeit.harness.router import ASK_MIN_CONFIDENCE, route_heuristic
 from codeit.harness.session import (
     DEFAULT_SESSION_HISTORY_CHARS,
-    DEFAULT_SESSIONS_DIR,
     ChatSession,
     ChatTurn,
     ReviewDecision,
     SessionStore,
+    default_sessions_dir,
     derive_session_title,
     format_session_history,
 )
@@ -80,6 +81,27 @@ DEFAULT_HISTORY_PATH = Path.home() / ".local" / "state" / "codeit" / "history"
 # Keep interactive traces outside target repositories by default so running `codeit`
 # inside an arbitrary git repo never pollutes `search`, diffs, or checkpoint rollbacks.
 DEFAULT_INTERACTIVE_TRACE_DIR = Path.home() / ".local" / "state" / "codeit" / "traces"
+
+_UNSET_PATH: object = object()
+
+
+def _xdg_state_base() -> Path:
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    return Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+
+
+def default_history_path() -> Path:
+    """Resolve prompt history path via `XDG_STATE_HOME`."""
+    return _xdg_state_base() / "codeit" / "history"
+
+
+def default_interactive_trace_dir() -> Path:
+    """Resolve interactive trace directory via `CODEIT_TRACE_DIR` or `XDG_STATE_HOME`."""
+    override = os.environ.get("CODEIT_TRACE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _xdg_state_base() / "codeit" / "traces"
+
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/ask", "Ask a read-only question about the repo or recent changes (no edits)"),
@@ -224,13 +246,16 @@ class PromptToolkitPrompter:
 
     def __init__(
         self,
-        history_path: Path | None = DEFAULT_HISTORY_PATH,
+        history_path: Path | None | object = _UNSET_PATH,
         file_provider: Callable[[], Sequence[str]] | None = None,
     ) -> None:
-        if history_path is not None:
+        resolved_history: Path | None = (
+            default_history_path() if history_path is _UNSET_PATH else history_path  # type: ignore[assignment]
+        )
+        if resolved_history is not None:
             try:
-                history_path.parent.mkdir(parents=True, exist_ok=True)
-                history = FileHistory(str(history_path))
+                resolved_history.parent.mkdir(parents=True, exist_ok=True)
+                history = FileHistory(str(resolved_history))
             except OSError:
                 history = InMemoryHistory()
         else:
@@ -343,13 +368,13 @@ class InteractiveSession:
         self,
         *,
         repo_dir: Path | None = None,
-        trace_dir: Path = DEFAULT_INTERACTIVE_TRACE_DIR,
-        sessions_dir: Path | None = DEFAULT_SESSIONS_DIR,
+        trace_dir: Path | None = None,
+        sessions_dir: Path | None = None,
         session_store: SessionStore | None = None,
         resume: bool = False,
         persist_sessions: bool = True,
         config: UserConfig | None = None,
-        config_path: Path | None = DEFAULT_CONFIG_PATH,
+        config_path: Path | None = None,
         persist_config: bool = True,
         console: Console | None = None,
         prompter: Prompter | None = None,
@@ -362,16 +387,36 @@ class InteractiveSession:
     ) -> None:
         self.console = console or Console()
         self.prompter = prompter or PromptToolkitPrompter()
-        self.trace_dir = trace_dir.expanduser().resolve()
-        self.config_path = config_path
+        self.trace_dir = (trace_dir or default_interactive_trace_dir()).expanduser().resolve()
+        self.config_path = config_path or default_config_path()
         self.persist_config = persist_config
         self.persist_sessions = persist_sessions
-        self.session_store = session_store or SessionStore(sessions_dir)
+        self.session_store = session_store or SessionStore(sessions_dir or default_sessions_dir())
         self._backend_factory = backend_factory
         self._discover_fn = discover_fn
 
-        self.config = config or load_user_config(config_path)
+        loaded_from_disk = config is None
+        self.config = config or load_user_config(self.config_path)
         self._cli_model_override = cli_model_override
+        if loaded_from_disk:
+            # Precedence: CLI flags > environment variables > saved config.json > defaults.
+            # Applying env overrides in memory only ensures ephemeral container envs (e.g.
+            # a Cloudflare tunnel URL) take effect without overwriting saved preferences.
+            env_ollama_url = os.environ.get("CODEIT_OLLAMA_URL", "").strip()
+            env_vllm_url = os.environ.get("CODEIT_VLLM_URL", "").strip()
+            if env_ollama_url:
+                self.config.ollama_url = env_ollama_url.rstrip("/")
+            if env_vllm_url:
+                self.config.vllm_url = env_vllm_url.rstrip("/")
+            target_backend = cli_backend_override or self.config.backend
+            if cli_model_override is None:
+                env_model_var = (
+                    "CODEIT_OLLAMA_MODEL" if target_backend == "ollama" else "CODEIT_VLLM_MODEL"
+                )
+                env_model = os.environ.get(env_model_var, "").strip()
+                if env_model:
+                    self.config.model = env_model
+                    self._cli_model_override = env_model
         if cli_backend_override is not None:
             self.config.backend = cli_backend_override
         if cli_model_override is not None:
@@ -1864,8 +1909,8 @@ def run_interactive_session(
 ) -> int:
     session = InteractiveSession(
         repo_dir=repo_dir,
-        trace_dir=trace_dir or DEFAULT_INTERACTIVE_TRACE_DIR,
-        sessions_dir=sessions_dir or DEFAULT_SESSIONS_DIR,
+        trace_dir=trace_dir or default_interactive_trace_dir(),
+        sessions_dir=sessions_dir or default_sessions_dir(),
         resume=resume,
         console=console,
         prompter=prompter,

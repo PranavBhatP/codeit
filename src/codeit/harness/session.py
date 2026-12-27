@@ -9,6 +9,7 @@ or checkpoint rollbacks in the user's repository.
 from __future__ import annotations
 
 import json
+import os
 import secrets
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -19,6 +20,14 @@ from pydantic import BaseModel, Field, ValidationError
 
 DEFAULT_SESSIONS_DIR = Path.home() / ".local" / "state" / "codeit" / "sessions"
 DEFAULT_SESSION_HISTORY_CHARS = 1_600
+
+
+def default_sessions_dir() -> Path:
+    """Resolve session dir via `XDG_STATE_HOME` (default: `~/.local/state/codeit/sessions`)."""
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "codeit" / "sessions"
+
 
 TurnKind = Literal["edit", "ask"]
 ReviewDecision = Literal["committed", "kept", "reverted", "none"]
@@ -127,7 +136,7 @@ class SessionStore:
     """Atomic JSON-file persistence for `ChatSession` records."""
 
     def __init__(self, sessions_dir: Path | None = None) -> None:
-        self.sessions_dir = (sessions_dir or DEFAULT_SESSIONS_DIR).expanduser()
+        self.sessions_dir = (sessions_dir or default_sessions_dir()).expanduser()
 
     def _path_for(self, session_id: str) -> Path:
         # Restrict filenames to safe basename characters so an ID can never escape `sessions_dir`.

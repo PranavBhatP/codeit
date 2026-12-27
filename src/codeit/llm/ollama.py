@@ -6,6 +6,7 @@ instead; we stay on the OpenAI path so both backends share one request shape.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -15,6 +16,19 @@ from codeit.llm.base import OpenAICompatBackend
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:3b"
+
+
+def default_ollama_url() -> str:
+    """Resolve the Ollama base URL from `CODEIT_OLLAMA_URL` or the local default."""
+    raw = os.environ.get("CODEIT_OLLAMA_URL", "").strip()
+    return raw.rstrip("/") if raw else DEFAULT_OLLAMA_URL
+
+
+def default_ollama_model() -> str:
+    """Resolve the Ollama model ID from `CODEIT_OLLAMA_MODEL` or the local default."""
+    raw = os.environ.get("CODEIT_OLLAMA_MODEL", "").strip()
+    return raw or DEFAULT_OLLAMA_MODEL
+
 
 _NUM_CTX_RE = re.compile(r"^\s*num_ctx\s+(\d+)\b", re.MULTILINE)
 

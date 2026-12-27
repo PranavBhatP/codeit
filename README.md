@@ -1,275 +1,169 @@
-# codeit — Project Plan
+# codeit
 
-**A self-built agent harness for local-LLM-powered code editing**
+A from-scratch, zero-framework agentic coding harness for local LLMs. `codeit` lets locally hosted models (Ollama or vLLM) read, search, edit, and verify code inside git repositories through a bounded, traced action loop. It supports any OpenAI-compatible local or remote model and is specifically engineered and benchmarked for running small 3B to 7B models on constrained 6GB VRAM hardware.
 
----
+## Features
 
-## Overview
+- **Zero agent frameworks:** Built directly on Python 3.12, `httpx`, `pydantic`, `tree-sitter`, `prompt_toolkit`, and `rich`.
+- **Grammar-constrained actions:** Emits one Pydantic discriminated-union JSON action per turn via vLLM `guided_json` or Ollama `response_format`, with a measured fallback parser and a read-only schema for `/ask`.
+- **KV-cache-aware context management:** Pins a compact 3-tier `tree-sitter` repo map at Turn 0, appends 1-line structural deltas after edits, calibrates token estimates online via EMA, and compacts turns in batches (90% to 60% watermarks) to preserve prompt prefixes.
+- **Pluggable edit strategies with AST validation:** Supports `search_replace` (with whitespace-tolerant fallback and closest-line hints), `whole_file` (with full-read checks, line-gutter stripping, and top-level symbol preservation), and `udiff` (`git apply --check`), all validated with `ast.parse` and per-file byte snapshots.
+- **Upfront task routing:** Classifies tasks once before Turn 0 (`heuristic` or constrained `llm`) to select specialist prompts, context-aware edit strategies, step floors, and read-only `/ask` execution without invalidating the KV prefix.
+- **Index-neutral git checkpoints:** Uses a temporary `GIT_INDEX_FILE` and `git write-tree` for per-turn rollback and session-scoped commits without modifying `.git/index` or `git stash`.
+- **Interactive terminal workbench:** Inline `prompt_toolkit` shell with `@file` and `/` completions, live Ollama/vLLM model discovery, two-stage streamed `/ask`, persistent multi-chat sessions, and active-model commit drafting.
+- **Reproducible evaluation suite:** 15 self-authored Python tasks with deterministic `pytest` oracles, JSONL per-step tracing, OFAT ablation sweeps, and an 8-category failure taxonomy generated directly from trace files on disk.
 
-**codeit** is a from-scratch agentic coding assistant harness (no LangChain/AutoGPT-style
-frameworks) that lets a locally-hosted LLM autonomously read, search, edit, and verify changes
-to a codebase through a bounded action loop. The project measures how reliably small local
-models complete bounded code-editing tasks, and how much of that reliability comes from the
-*harness* rather than the model.
+## Quick Start
 
-**Tech stack:** Python 3.12 (core harness), vLLM + Ollama (model serving), Pydantic (action
-schema + grammar-constrained decoding), git (edit application/rollback), `tree-sitter`
-(code-aware search), optional Go layer (scheduling proxy).
+### Prerequisites
 
-**Timeline:** 8 weeks.
+- Python 3.12 (`uv` recommended)
+- Git
+- A running local or remote [Ollama](https://ollama.com/) or [vLLM](https://docs.vllm.ai/) server
 
-### Hardware budget (drives most design decisions)
+### Installation
 
-Target machine: **RTX 3050 Laptop, 6GB VRAM**. This is the central constraint of the project.
+```bash
+git clone <repo-url>
+cd codeit-agentic-harness-project
 
-| | weights | usable ctx | notes |
-|---|---|---|---|
-| Qwen2.5-Coder-7B-Instruct, Q4_K_M (Ollama) | ~4.7GB | ~8–16k | partial CPU offload; slow but works |
-| Qwen2.5-Coder-7B-Instruct-AWQ (vLLM) | ~5.2GB | very tight | needs low `--max-model-len`, may not fit |
-| Qwen2.5-Coder-3B-Instruct-AWQ (vLLM) | ~2.2GB | 32k+ | the fast path; primary vLLM target |
+# Install with uv (creates .venv with Python 3.12)
+uv sync
 
-Rough KV-cache planning math (fp16, GQA): 7B ≈ **57KB/token**, 3B ≈ **36KB/token**. So 16k of
-7B context is ~0.9GB — which, on top of 4.7GB of weights, is the whole card.
+# Or with pip inside a Python 3.12 virtualenv
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
 
-**Consequence:** the agent cannot hold a repo in context. Context budgeting, retrieval, and
-observation truncation are load-bearing components, not Phase 3 polish. Treat the context
-window as a managed resource with an explicit accounting layer.
+### Basic Usage
 
----
+```bash
+# Start the interactive workbench in the current git repository
+codeit
 
-## Phase 0 — Scaffold (Days 1–2)
+# Run a single headless edit with automated pytest verification
+codeit edit --repo /path/to/repo --mode routed --verify "pytest -q" \
+  "Fix the off-by-one bug in paginate.py"
 
-**Goal:** Nothing interesting, done once, correctly.
-
-- `git init`; Python **3.12** venv (vLLM wheels lag new CPython releases — 3.14 will not work).
-- `pyproject.toml`, ruff + pytest, `codeit` console entry point.
-- **Trace logging first.** A `Trace` object writing newline-delimited JSON per loop step:
-  step index, prompt token count, raw completion, parsed action, tool result, wall time,
-  tokens/sec. Everything downstream (debugging, eval, writeup) reads these files.
-
-**Exit criteria:** `codeit --version` runs; a stub loop writes a well-formed trace file.
-
----
-
-## Phase 1 — Model Serving & Action Schema (Weeks 1–2)
-
-**Goal:** A local model that reliably emits schema-valid actions.
-
-- Stand up vLLM and Ollama behind one interface:
-  `complete(messages, schema=None) -> Completion` (text + token counts + timing).
-  Both speak OpenAI-compatible HTTP; prefer that over Python SDKs to keep the seam thin.
-- Define the action schema as Pydantic models: `read_file`, `search`, `edit_file`,
-  `run_command`, `done`. One action per turn — easier to trace, and small models handle it
-  far better than multi-action batches.
-- **Constrain generation rather than parsing it after the fact:** vLLM guided JSON
-  (xgrammar backend) and Ollama's schema `format`. Malformed output stops being the common
-  case. Keep a tolerant text parser as a documented fallback path — and measure how often
-  each path is taken, since Ollama/vLLM constraint support differs and that becomes an
-  eval dimension.
-- Prompt assembly lives in `prompts/` as versioned templates, not f-strings inline in the loop.
-
-**Exit criteria:** For each of the five action types, the model emits a schema-valid call
-that round-trips through the parser, across both backends, logged to a trace.
-
----
-
-## Phase 2 — File Tools, Edit Application & Minimal Eval (Weeks 3–4)
-
-**Goal:** Actions that do real work, safely — and a way to score them.
-
-- `read_file` (with line-range windowing and a hard output cap) and `search` (grep-based).
-- `edit_file` as a **pluggable edit strategy**, applied inside a git-tracked working copy:
-  - `search_replace` — exact-match old/new blocks. **Default.**
-  - `udiff` — unified diff via git apply.
-  - `whole_file` — full rewrite. The dumb baseline; often wins on small models.
-  Line numbers and hunk headers are a precision tax a 7B model pays badly, so do not assume
-  udiff is the right default. Which format survives contact with a local model is an
-  *empirical question this project answers* (Phase 5).
-- `run_command` with an explicit, honest threat model: **accident containment, not adversarial
-  isolation.** argv lists (no shell), hard timeout, cwd pinned to the working copy, output
-  truncated, environment scrubbed, command deny-list. Document what this does *not* stop.
-- Rollback via `git stash` / `git checkout` — every task starts from a clean tree and any
-  failed edit or failed verification reverts.
-- **Minimal eval runner (3 tasks).** Needed now so Phase 3's retry loop has a baseline to
-  beat. Each task = git fixture + instruction + verification command.
-
-**Exit criteria:** The agent applies an edit to a real repo with `git diff` showing exactly
-the intended change; a failed edit leaves the tree clean; `codeit eval` scores 3 tasks.
-
----
-
-## Phase 3 — Verification Loop & Retrieval (Weeks 5–6)
-
-**Goal:** Close the loop — the agent checks its own work and retries on failure.
-
-- Run tests/linter after each edit; feed truncated pass/fail output back as an observation.
-- Bounded retry with an explicit budget: max iterations, max tokens, max wall time.
-  Budget state is visible in the prompt so the model knows it is running out of room.
-- **Context manager** (the real work of this phase, given the 6GB budget): token accounting
-  per message, observation truncation with head/tail retention, eviction of stale tool
-  results, and a running summary of what has already been tried. Measure how often tasks
-  fail from context exhaustion versus reasoning failure — this distinction is the most
-  interesting number in the project.
-- Code-aware retrieval: `tree-sitter` symbol/definition search replacing plain grep.
-  Embeddings only if time allows — symbol search is likely to beat them on this task shape.
-
-**Exit criteria:** The agent fails a test, reads the failure, revises its edit, and passes on
-a later attempt, with no manual intervention, and the trace shows each step.
-
----
-
-## Phase 4 — Robustness Pass (Week 7)
-
-**Goal:** Handle the failure modes that actually show up.
-
-- Pre-apply edit validation: reject non-matching search blocks, empty edits, paths outside
-  the working copy, and (for Python targets) edits that fail to parse.
-- Loop guards: no-progress detection (repeated identical actions), oscillation detection,
-  hard caps on every budget.
-- Edge cases: multi-file changes, partial application, ambiguous instructions, model asking
-  to read a file that does not exist.
-- **Failure taxonomy.** Tag every failed trace with a category (bad edit format, context
-  exhaustion, wrong file, hallucinated API, gave up early, loop). This table is the
-  centerpiece of the writeup — it is the part that shows systems judgment rather than
-  prompt luck.
-
-**Exit criteria:** Every catalogued bad-input case produces a clear error and a clean tree.
-No hangs, no corrupted state, no partial edits left behind.
-
----
-
-## Phase 5 — Evaluation & Writeup (Week 8)
-
-**Goal:** A defensible benchmark, not a demo.
-
-- **12–15 self-authored tasks** with deterministic test oracles (type-hint additions, bug
-  fixes with a failing test, helper extraction, small refactors, docstring/API changes).
-  Self-authored over SWE-bench-lite deliberately: SWE-bench resolve rates for quantized
-  7B-class models are near the noise floor, so the results would say nothing about the
-  harness. Note the tradeoff — self-authored tasks are not comparable to published numbers.
-- Two eval sweeps:
-  - **Model/backend:** 3B-AWQ/vLLM vs. 7B-Q4/Ollama vs. (if it fits) 7B-AWQ/vLLM.
-    Quantization confounds model-size comparisons — control for it or state it.
-  - **Harness ablation** (hold the model fixed, vary the harness): edit format ×
-    {search_replace, udiff, whole_file}, retrieval × {grep, tree-sitter}, retry budget ×
-    {1, 3, 6}, constrained decoding × {on, off}. Cheaper than the model sweep and more
-    informative — it isolates the contribution of *your* work.
-- Report: success rate (pass@1), iterations-to-success, tokens per task, latency and
-  tokens/sec per backend, failure taxonomy breakdown.
-- Writeup: architecture, results tables, and design decisions compared against Aider
-  (edit formats, repo map) and OpenHands (sandboxing, event stream) — including where
-  codeit deliberately diverges and why.
-
-**Exit criteria:** `codeit eval --sweep` reproduces every table in the README from trace
-files on disk.
-
----
-
-## Deliverables Checklist
-
-- [x] CLI (`codeit` / `codeit chat`, `codeit edit "<instruction>"`, `codeit eval`, `codeit eval --sweep`, `codeit eval --report-from`)
-- [x] Interactive inline workbench (`prompt_toolkit` + `RichLoopUI`, live Ollama/vLLM model discovery, `@file` & `/` completions, persistent multi-chat sessions, read-only two-stage `/ask`, checkpoint-safe `/undo`, active-model traced commits)
-- [x] Action schema + constrained decoding + fallback parser
-- [x] Tools: read / search / edit / run / done
-- [x] Pluggable edit strategies (search_replace / udiff / whole_file) + pre-apply AST validation
-- [x] Context manager with token accounting, head/tail truncation, and stale-turn eviction
-- [x] Verification + bounded retry loop + loop guards
-- [x] Self-contained trace logging (JSONL) for every run
-- [x] 15-task benchmark suite + eval runner + OFAT ablation & resumable model sweep support
-- [x] Deterministic trace-backed failure taxonomy table
-- [x] README with architecture + design-decision writeup + reproducible benchmark commands
-- [ ] (Stretch) Go scheduling proxy in front of vLLM
-
----
+# Run the 15-task benchmark suite
+codeit eval --mode routed
+```
 
 ## Architecture
 
-`codeit` keeps the entire agent loop, context budgeting, edit validation, and trace logging in plain Python 3.12 with zero agent frameworks:
+### System Overview
 
-```text
-CLI (codeit / codeit chat / codeit edit / codeit eval --sweep)
-  ├─► ui/interactive.py (inline prompt_toolkit shell, @file & / completions, menus, diff review)
-  │     ├─► llm/discovery.py    (live Ollama /api/tags + /api/ps & vLLM /v1/models + VRAM warnings)
-  │     ├─► harness/config.py   (saved user preferences + per-repo verify defaults)
-  │     ├─► harness/session.py  (persistent multi-chat SessionStore + Turn-0 [Session History])
-  │     └─► harness/commit.py   (active-model commit_msg_v1 generator + CommitEvent tracing)
-  └─► harness/loop.py (bounded multi-turn loop + two-stage read-only /ask + checkpoint rollback)
-        ├─► harness/budget.py   (steps, retries, derived total tokens, cold-start auto-probed ctx)
-        ├─► harness/router.py   (task routing incl. edit-vetoed `ask`, context-aware edit strategy)
-        ├─► harness/context.py  (server-calibrated token est., pinned repo map, watermarked compaction)
-        ├─► harness/guards.py   (thought-free fingerprinting, identical/oscillation/thrash halts)
-        ├─► llm/{ollama,vllm}.py (OpenAI-compatible SSE streaming + JSON Schema constrained decoding)
-        ├─► actions/{schema,parse}.py (Pydantic discriminated union + read-only schema + fallback)
-        ├─► tools/dispatch.py
-        │     ├─► workspace.py   (index-neutral git tree checkpoints, session-scoped commit & stash)
-        │     ├─► repo_map.py    (compact Turn-0 [Repo] snapshot + append-only [Repo delta] diffs)
-        │     ├─► read.py        (1-indexed windowing, 8KB cap, missing-file path hints)
-        │     ├─► retrieval.py   (hybrid tree-sitter definitions + [References] + filename grep fallback)
-        │     ├─► edits/         (resilient search_replace | udiff | guarded whole_file + ast.parse)
-        │     └─► run.py         (accident containment: no shell, argv, cwd pin, scrubbed env, deny-list)
-        ├─► harness/verify.py   (done-gated verification, full pytest -vv diffs, max_steps safety net)
-        └─► harness/trace.py    (JSONL: Header, Step*, End, optional EvalOutcome / CommitEvent)
-              └─► eval/{runner,sweep,taxonomy,report}.py (reproducible tables strictly from traces)
+```mermaid
+flowchart LR
+    User(["CLI & Interactive Shell"]) --> Harness
+
+    subgraph Harness["Core Agent Harness (Python 3.12)"]
+        direction TB
+        Route["Turn-0 Router & Budgets"]
+        Loop["Bounded Loop & Loop Guards"]
+        Ctx["KV-Aware Context Manager"]
+        Route --> Loop
+        Loop <--> Ctx
+    end
+
+    Harness <-->|"SSE Stream + JSON Schema"| LLM["Local LLM Serving (Ollama / vLLM)"]
+    Harness <-->|"Read / Search / Edit / Run"| Tools["Tools & Git Workspace (AST, tree-sitter, Checkpoints)"]
+    Harness -->|"Append-Only JSONL"| Eval["Traces & Offline Eval (OFAT, Taxonomy)"]
 ```
 
----
+### Multi-Turn Execution Flow
 
-## Design Decisions: `codeit` vs. Aider & OpenHands
+```mermaid
+flowchart TD
+    Start(["User Prompt / Eval Task"]) --> Setup["Turn-0 Setup: Probe Ctx + Route + Repo Map"]
+    Setup --> Ctx["Build Prompt: Append-Only / Compact at 90%"]
+    Ctx --> LLM["Stream Constrained JSON Action"]
+    LLM --> Act{"Action Type"}
 
-| Dimension | Aider / OpenHands | `codeit` | Why `codeit` diverges |
+    Act -->|read / search / run| Tool["Run Tool & Cap Output"]
+    Act -->|edit_file| Edit["Validate AST/Symbols & Apply"]
+    Act -->|done| Verify{"Verify Code (pytest -vv)"}
+
+    Tool --> Guard["Loop Guard & Budget Check"]
+    Edit --> Guard
+
+    Verify -->|Pass| Done(["Success: Review Diff / Commit"])
+    Verify -->|Fail| Guard
+
+    Guard -->|Continue| Ctx
+    Guard -->|Halt / Exhausted| Rollback(["Rollback to Git Checkpoint"])
+```
+
+### Core Subsystems
+
+- **LLM Wire Layer (`llm/`):** Thin `OpenAICompatBackend` over `/v1/chat/completions` with SSE streaming to separate prefill latency (`ttft_s`) from pure decode throughput (`decode_tok_s`) and capture `cached_tokens`. Probes actual allocated server context (`vLLM /v1/models` `max_model_len`, or Ollama `/api/ps` with a cold-start zero-token `/api/generate` preload instead of trusting theoretical training maxes).
+- **Action Protocol (`actions/`):** Discriminated union over `read_file`, `search`, `edit_file`, `run_command`, and `done`. The JSON Schema is parameterized per edit strategy and narrows to `ReadOnlyAction` during `/ask`. Every step records its `parse_path` (`constrained`, `unconstrained`, `fallback`, or `failed`).
+- **Context & Budgets (`harness/context.py`, `harness/budget.py`):** Enforces explicit caps on steps, failed verification retries, cumulative tokens, wall time, and per-turn context. Keeps messages strictly append-only until 90% of `max_context_tokens`, then evicts oldest turns down to 60% in one batch and refreshes the Turn-0 repo map. Truncates long observations with 40% head / 60% tail retention so `pytest` assertion errors at the bottom are preserved.
+- **Code Retrieval & Repo Map (`tools/repo_map.py`, `tools/retrieval.py`):** Generates a 3-tier repo summary (directory symbols, keyword-ranked paths, or directory counts) capped at `min(600 tokens, 15% ctx)`. `search` combines `tree-sitter` Python definitions with non-definition `[References]` call sites and falls back to plain grep for non-Python text.
+- **Loop Guards & Verification (`harness/guards.py`, `harness/verify.py`):** Fingerprints actions without `thought` to detect repeated identical calls (one-shot nudge + `temperature=0.25` recovery before halting), period-2/3 oscillations, and consecutive edit/parse failures. Verification defaults to `done`-gated execution (upgrading `pytest -q` to `-vv --tb=short --no-header`) with a `max_steps` auto-verify safety net.
+- **Execution Safety (`tools/run.py`):** Implements accident containment rather than an adversarial security sandbox: `shell=False`, `argv` lists, pinned `cwd`, 30s timeout, 8KB output cap, allowlisted environment scrubbing (`PYTHONDONTWRITEBYTECODE=1` avoids stale bytecode on fast edit loops), and a binary/git deny-list. For OS-level isolation, run `codeit` inside the bundled Docker/Podman container.
+- **Observability & Prompts (`harness/trace.py`, `prompts/`, `ui/events.py`):** All prompts live in `src/codeit/prompts/` as versioned text templates (`system_v1` to `v3`, `route_*_v1`, `ask_v1`, `ask_answer_v1`, `commit_msg_v1`) so every run attributes outcomes to an exact prompt version. Core harness code emits typed `UIEvent` objects to an `EventSink` protocol with zero terminal imports, and flushes a self-contained JSONL trace (`Header`, `Step*`, `End`, plus optional `EvalOutcome` or `CommitEvent`) per step.
+
+## Hardware Budget (6GB VRAM & Remote Scaling)
+
+`codeit` targets constrained consumer GPUs such as an RTX 3050 Laptop (6GB VRAM) while scaling automatically when pointed at larger local or remote GPUs.
+
+| Model / Serving Point | Weights | Usable Context | Notes |
 |---|---|---|---|
-| **Edit formats** | **Aider** selects a model-specific edit format per frontier model (search/replace, udiff, whole-file). | Exposes `search_replace`, `udiff`, and `whole_file` behind one `EditStrategy` protocol and parameterizes the JSON Schema per strategy. | For quantized 3B–7B models, edit-format reliability is an *empirical question*, not a settled assumption — keeping all three intact makes edit format a clean Phase 5 ablation axis. |
-| **Codebase retrieval** | **Aider** builds an in-memory `tree-sitter` symbol + reference graph, runs PageRank seeded by chat context, and injects a token-capped repo map into the prompt every turn. | Compact 3-tier `[Repo]` snapshot pinned at Turn 0 (`repo_map.py`, capped at `min(600, 15% ctx)` tokens) + 1-line append-only `[Repo delta]` after mutating steps + hybrid `tree-sitter` definitions & `[References]` search (`retrieval.py`). | Re-rendering a repo map at the front of the prompt every turn busts KV-cache prefix hits on 6GB VRAM. Pinning the initial compact snapshot at Turn 0, appending structural deltas at the tail (0 tokens on non-mutating turns), and refreshing the Turn-0 snapshot only on compaction epochs keeps discovery at 0 turns while sustaining **>85% KV-cache hit rates**. |
-| **Execution safety** | **OpenHands** isolates tool execution inside Docker containers. | Honest **accident containment** (`shell=False`, `argv` lists, pinned `cwd`, scrubbed env, 30s timeout, command deny-list) + clean-tree git rollback. | Docker isolation adds container startup latency and operational overhead disproportionate to running local `pytest` on trusted benchmark repos. The threat model is explicitly documented as stopping a confused 3B–7B model from accidental damage, *not* defending against adversarial code. |
-| **Observability & eval** | **OpenHands** maintains a typed event stream across runtime and agent processes. | Flat newline-delimited JSON (`traces/*.jsonl`) flushed per step, with an `EvalOutcome` record appended on eval runs. | One self-contained file per run makes debugging (`jq`), crash recovery (truncated last line tolerated), deterministic failure-taxonomy classification (`eval/taxonomy.py`), and offline table regeneration (`--report-from`) trivial with zero database or external manifest. |
-| **Action grammar** | Free-form tool calls or markdown code blocks parsed post-hoc. | One Pydantic-discriminated JSON action per turn, enforced via vLLM `guided_json` / Ollama `format`, with a measured fallback parser. | Small models degrade sharply on multi-action batches and malformed JSON; constraining decoding eliminates most format errors while logging `parse_path` lets the ablation measure the exact gain. |
+| Qwen2.5-Coder-3B-Instruct-AWQ (vLLM, 6GB) | ~2.2GB | 32k+ | Fast path on 6GB VRAM |
+| Qwen2.5-Coder-7B-Instruct Q4_K_M (Ollama, 6GB) | ~4.7GB | ~8k to 16k | Partial CPU offload if context grows too large |
+| Qwen2.5-Coder-7B-Instruct-AWQ (vLLM, 6GB) | ~5.2GB | Very tight | Requires low `--max-model-len` |
+| Qwen2.5-Coder-14B-Instruct Q4_K_M (Ollama, Colab L4 24GB) | ~9.0GB | 8k to 16k | Served remotely via `cloudflare-tunnel/codeit_proxy.ipynb` |
 
----
+With GQA fp16 KV cache, 7B consumes roughly 57KB/token (~0.9GB at 16k) and 3B consumes roughly 36KB/token. Useful server-side flags on 6GB cards include `OLLAMA_KV_CACHE_TYPE=q8_0` and `OLLAMA_FLASH_ATTENTION=1` (halves KV-cache VRAM), or vLLM's `--enable-prefix-caching` and n-gram prompt-lookup speculative decoding.
 
-## Benchmark Suite & Reproducing Results
+## Benchmarks & Reproducibility
 
-`codeit` evaluates on **15 self-authored Python tasks** (`src/codeit/eval/tasks/`) with deterministic `pytest` oracles across five categories:
-- **Bug fixes (5):** `fix_empty_input`, `fix_off_by_one`, `fix_parser_bug`, `fix_mutable_default`, `fix_sort_tiebreak`
-- **Type hints (3):** `add_type_hints_vec`, `add_type_hints_cache`, `add_type_hints_flags`
-- **Helper extraction (2):** `extract_normalize_helper`, `extract_money_validator`
-- **Multi-file refactors (3):** `refactor_rename_multi_file`, `refactor_to_dataclass`, `refactor_dispatch_ops`
-- **API & docstrings (2):** `api_add_backoff_param`, `api_structured_result`
+`codeit` includes 15 self-authored Python tasks (`src/codeit/eval/tasks/`) with deterministic `pytest` oracles across five categories: bug fixes (5), type hints (3), helper extraction (2), multi-file refactors (3), and API/docstring changes (2).
 
-**Methodological notes:**
-- **Why self-authored over SWE-bench-lite:** Quantized 3B–7B models sit near the noise floor on SWE-bench-lite, hiding harness-level differences. Self-authored tasks cleanly separate edit-format, retrieval, retry, and grammar effects — at the tradeoff of not being directly comparable to published SWE-bench leaderboards.
-- **OFAT ablation:** `--sweep ablation` holds the baseline (`search_replace`, `tree_sitter`, `max_edit_retries=3`, `constrain=True`) fixed and varies one axis at a time (7 unique configs × 15 tasks = 105 runs instead of 540 in a full Cartesian grid).
-- **Quantization confounding:** Comparing 3B-AWQ (vLLM) against 7B-Q4_K_M (Ollama) changes model size, quantization scheme, and serving engine simultaneously; treat model-sweep numbers as end-to-end 6GB-card serving-point comparisons rather than pure parameter-scaling curves.
+- **Why self-authored tasks:** Quantized 3B to 7B models sit near the noise floor on SWE-bench-lite, hiding harness-level effects. Self-authored tasks isolate edit format, retrieval, retry, grammar, and routing deltas cleanly (at the tradeoff of not being comparable to SWE-bench leaderboards).
+- **OFAT ablation:** `--sweep ablation` holds the baseline (`search_replace`, `tree_sitter`, `max_edit_retries=3`, `constrain=True`) fixed and varies one axis at a time (7 configs x 15 tasks = 105 runs instead of 540 in a full Cartesian grid).
+- **Quantization confounding:** Comparing 3B-AWQ (vLLM) and 7B-Q4_K_M (Ollama) varies model size, quantization, and engine simultaneously; treat cross-model comparisons as end-to-end 6GB serving points.
 
-### Running the Sweeps & Regenerating Tables
+### Reproducing the Sweeps
 
-All benchmark tables are generated exclusively from `.jsonl` trace files on disk (never hand-assembled):
+All tables below are generated strictly from `.jsonl` trace files on disk (zero LLM calls needed for `--report-from`):
 
 ```bash
-# 1. Harness ablation sweep (7 OFAT configs x 15 tasks) on one local server
+# 1. Harness ablation sweep (7 OFAT configs x 15 tasks)
 codeit eval --sweep ablation --backend ollama --sweep-dir traces/sweep-ablation --resume
 
-# 2. Model/backend sweep on a single 6GB GPU (run one server at a time into the same dir)
+# 2. Router comparison sweep (direct vs routed)
+codeit eval --sweep router --backend ollama --sweep-dir traces/sweep-router --resume
+
+# 3. Multi-model sweep on a single 6GB GPU (run one server at a time into the same dir)
 codeit eval --sweep models --backend vllm --sweep-dir traces/sweep-models --resume
-# ...stop vLLM, start Ollama...
 codeit eval --sweep models --backend ollama --sweep-dir traces/sweep-models --resume
 
-# 3. Reproduce every Markdown table (Model Comparison, 4 Ablations, Categories, Failure Taxonomy)
-#    purely from trace files on disk — zero LLM calls:
+# 4. Regenerate all Markdown tables offline from trace files
 codeit eval --report-from traces/sweep-ablation
-codeit eval --report-from traces/sweep-models
+codeit eval --report-from traces/sweep-router-20261219-171035
+codeit eval --report-from traces/colab_scaling
 ```
 
-> **Optional server-side 6GB VRAM speedups:** When serving locally, you can pair `codeit`'s
-> prefix-stable epoch compaction and streaming TTFT telemetry with server flags such as
-> `OLLAMA_KV_CACHE_TYPE=q8_0` (halves KV-cache VRAM on 7B) or vLLM's
-> `--enable-prefix-caching` + `--speculative-config '{"method":"ngram","num_speculative_tokens":5,"prompt_lookup_max":4}'`
-> (lossless prompt-lookup speedup for `whole_file` edits).
+### Cross-Scale Summary (3B vs 7B vs 14B)
 
-### Harness Ablation Results (`ollama / qwen2.5-coder:3b`, RTX 3050 6GB)
+Compiled directly from `traces/sweep-ablation/`, `traces/sweep-router-20261219-171035/`, and `traces/colab_scaling/`:
 
-Generated directly from `traces/sweep-ablation/` (105 runs, ~16 min wall time) via `codeit eval --report-from traces/sweep-ablation`:
+| Model / Hardware | Mode & Edit Strategy | pass@1 | tok/task | wall_s | mean_ttft_s | cached_tok% |
+|---|---|---|---|---|---|---|
+| `qwen2.5-coder:3b` (RTX 3050 6GB) | direct (`search_replace`) | 3/15 (20.0%) | 5924 | 9.52 | - | - |
+| `qwen2.5-coder:3b` (RTX 3050 6GB) | direct (`whole_file`) | 8/15 (53.3%) | 4471 | 10.66 | - | - |
+| `qwen2.5-coder:7b` (RTX 3050 6GB) | direct (`search_replace`) | 4/15 (26.7%) | 7234 | 14.97 | 0.208 | 85.8% |
+| `qwen2.5-coder:7b` (RTX 3050 6GB) | routed (specialist + guards) | 11/15 (73.3%) | 7762 | 18.72 | 0.208 | 85.8% |
+| `qwen2.5-coder:14b` (Colab L4 24GB) | direct (`search_replace`) | 11/15 (73.3%) | 7221 | 34.81 | 0.583 | 87.7% |
 
-#### Ablation: Edit Format
+On `direct` mode (`search_replace`), scaling from 7B to 14B lifts `pass@1` from 26.7% to 73.3%. Applying `codeit`'s routed harness (upfront task routing, context-aware `whole_file` + AST guards, `pytest -vv` diffs, and hybrid symbol/reference search) lets the local 7B model on 6GB VRAM match the 14B `direct` score (11/15, 73.3%) in nearly half the wall time (18.72s vs 34.81s).
+
+### Harness Ablation (`ollama / qwen2.5-coder:3b`, RTX 3050 6GB, 105 runs)
+
+#### Edit Format
 
 | edit_strategy | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
 |---|---|---|---|---|---|---|
@@ -277,14 +171,14 @@ Generated directly from `traces/sweep-ablation/` (105 runs, ~16 min wall time) v
 | udiff | 0/15 (0.0%) | - | 5877 | 10.78 | 50.1 | 0.0% |
 | whole_file | 8/15 (53.3%) | 4.25 | 4471 | 10.66 | 51.5 | 9.5% |
 
-#### Ablation: Retrieval Mode
+#### Retrieval Mode
 
 | retrieval | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
 |---|---|---|---|---|---|---|
 | tree_sitter | 3/15 (20.0%) | 3.67 | 5924 | 9.52 | 48.6 | 1.2% |
 | grep | 3/15 (20.0%) | 3.67 | 6142 | 8.84 | 51.7 | 1.2% |
 
-#### Ablation: Retry Budget
+#### Retry Budget
 
 | max_edit_retries | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
 |---|---|---|---|---|---|---|
@@ -292,24 +186,14 @@ Generated directly from `traces/sweep-ablation/` (105 runs, ~16 min wall time) v
 | 3 | 3/15 (20.0%) | 3.67 | 5924 | 9.52 | 48.6 | 1.2% |
 | 6 | 3/15 (20.0%) | 3.33 | 6051 | 8.41 | 51.4 | 1.2% |
 
-#### Ablation: Constrained Decoding
+#### Constrained Decoding
 
 | constrain | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
 |---|---|---|---|---|---|---|
 | on | 3/15 (20.0%) | 3.67 | 5924 | 9.52 | 48.6 | 1.2% |
 | off | 3/15 (20.0%) | 4.00 | 5393 | 8.55 | 53.7 | 92.6% |
 
-#### Pass Rate by Task Category (All 105 Runs)
-
-| category | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
-|---|---|---|---|---|---|---|
-| api_docstring | 1/14 (7.1%) | 2.00 | 5427 | 10.06 | 51.8 | 14.7% |
-| bug_fix | 17/35 (48.6%) | 3.65 | 3681 | 5.82 | 50.0 | 14.6% |
-| helper_extract | 2/14 (14.3%) | 5.00 | 4703 | 7.01 | 51.0 | 23.9% |
-| refactor | 2/21 (9.5%) | 5.50 | 6960 | 9.06 | 51.7 | 14.7% |
-| type_hints | 0/21 (0.0%) | - | 6403 | 14.12 | 51.9 | 14.9% |
-
-#### Failure Taxonomy (83 Failed Runs Across All 105)
+#### Failure Taxonomy (83 Failed Runs Across 105)
 
 | category | count | share |
 |---|---|---|
@@ -320,154 +204,134 @@ Generated directly from `traces/sweep-ablation/` (105 runs, ~16 min wall time) v
 | runtime_error | 4 | 4.8% |
 | gave_up_early | 2 | 2.4% |
 
-#### Key Findings
-- **Edit format dominates on 3B models:** `whole_file` jumped `pass@1` from **20.0% → 53.3% (8/15)** while using **25% fewer tokens/task** (`4,471` vs. `5,924`) than `search_replace` because it eliminated failed match retries and hit **zero `loop` failures**. `udiff` scored **0/15** (8 `bad_edit_format` + 7 `loop`), confirming that hunk headers and line numbers are a precision tax a 3B model cannot pay.
-- **Format/loop failures outweigh reasoning failures 10-to-1:** `bad_edit_format` (43.4%) + `loop` (30.1%) accounted for **73.5%** of all failures, whereas pure logic failures (`wrong_logic`) were only **7.2%**.
-- **Constrained decoding vs. tolerant fallback:** Turning grammar constraints off pushed `fallback%` from **1.2% → 92.6%**, yet `actions/parse.py`'s fallback parser recovered enough markdown-fenced/prose responses to match `pass@1` (3/15) at ~10% higher throughput (`53.7` vs. `48.6` tok/s).
-- **Retry budget saturates at 3:** Moving `1 → 3` improved `pass@1` (13.3% → 20.0%), while `3 → 6` added 0% because stuck `search_replace` runs hit `LoopGuard` instead of self-correcting.
-- **Zero context exhaustion:** `ContextManager` held the 3,500-token ceiling with **0 `context_exhausted`** failures across all 105 runs.
-- **Why `type_hints` scored 0/21:** Under `search_replace`, the 3B model repeatedly failed multi-line exact matches; under `whole_file`, `max_tokens=512` occasionally truncated longer rewritten files mid-JSON.
+Key findings from the 3B sweep:
+- `whole_file` lifted `pass@1` from 20.0% to 53.3% (8/15) while using 25% fewer total tokens/task (`4,471` vs `5,924`) because it eliminated failed match retries. `udiff` scored 0/15 due to hunk header and line-number errors.
+- Format and loop failures (`bad_edit_format` 43.4% + `loop` 30.1% = 73.5%) outnumbered logic failures (`wrong_logic` 7.2%) by 10 to 1.
+- Disabling constrained decoding pushed fallback parses from 1.2% to 92.6% at ~10% higher throughput (`53.7` vs `48.6` tok/s).
+- `ContextManager` held the 3,500-token ceiling with zero `context_exhausted` failures across all 105 runs.
 
-### Router & Hardening Sweep Results (`ollama / qwen2.5-coder:7b`, RTX 3050 6GB)
+### Router & Hardening Sweep (`ollama / qwen2.5-coder:7b`, RTX 3050 6GB, 30 runs)
 
-Generated directly from `traces/sweep-router-20261219-171035/` (30 runs = 15 `direct` + 15 `routed`) via `codeit eval --report-from traces/sweep-router-20261219-171035`, measuring the full post-Phase 8 harness (task routing, compact `[Repo]` map + live deltas, full-read & symbol-preservation `whole_file` guards, `done`-gated verification with full `pytest -vv` diffs, hybrid definitions+references `search`, and derived `max_total_tokens`):
+Evaluates upfront task routing, pinned `[Repo]` maps + live deltas, full-read and symbol-preservation `whole_file` guards, `done`-gated verification with full `pytest -vv` diffs, and hybrid definitions+references `search`.
 
-#### Ablation: Router Mode
+#### Router Mode
 
 | mode | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
 |---|---|---|---|---|---|---|
 | direct | 4/15 (26.7%) | 5.50 | 7234 | 14.97 | 23.7 | 0.0% |
 | routed | 11/15 (73.3%) | 5.73 | 7762 | 18.72 | 23.1 | 0.0% |
 
-#### Pass Rate by Task Category (All 30 Runs)
-
-| category | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
-|---|---|---|---|---|---|---|
-| api_docstring | 2/4 (50.0%) | 6.50 | 7269 | 20.31 | 23.6 | 0.0% |
-| bug_fix | 7/10 (70.0%) | 5.00 | 5581 | 11.55 | 23.5 | 0.0% |
-| helper_extract | 2/4 (50.0%) | 7.00 | 8693 | 18.46 | 23.2 | 0.0% |
-| refactor | 1/6 (16.7%) | 11.00 | 10735 | 20.12 | 23.6 | 0.0% |
-| type_hints | 3/6 (50.0%) | 4.00 | 6811 | 19.00 | 23.0 | 0.0% |
-
-#### Failure Taxonomy (15 Failed Runs Across All 30)
-
-| category | count | share |
-|---|---|---|
-| bad_edit_format | 5 | 33.3% |
-| loop | 5 | 33.3% |
-| wrong_logic | 3 | 20.0% |
-| hallucinated_api | 2 | 13.3% |
-
-#### Inference Telemetry
+#### Inference & KV-Cache Telemetry
 
 | backend / model | mean_ttft_s | decode_tok/s | cached_tok% | prefix_invalidations |
 |---|---|---|---|---|
 | ollama / qwen2.5-coder:7b | 0.208 | 25.3 | 85.8% | 0 |
 
-#### Key Findings
-- **Task routing + harness hardening reached 73.3% pass@1 (11/15) on a local 7B model:** `routed` beat `direct` by **+46.6 pp** (`73.3%` vs. `26.7%`), solving **100%** of `api_docstring` (2/2) and `helper_extract` (2/2), **80%** of `bug_fix` (4/5), **67%** of `type_hints` (2/3), and multi-file `refactor_rename_multi_file` — all with **0.0% fallback** parses.
-- **Targeted bottleneck fixes moved `routed` from 53.3% → 73.3% (+20 pp) in one pass:**
-  - Full `pytest -vv --tb=short --no-header` diffs unlocked `add_type_hints_flags` (4 steps) by surfacing `typing.List[str] != list[str]` instead of `... use -vv to show`.
-  - Distinguishing `def`-to-`lambda` rewrites in `validate_python_symbol_preservation()` unlocked `extract_normalize_helper` (5 steps).
-  - Hybrid `search_symbols()` (`[References]` call sites) + `refactor` `min_steps=10` unlocked multi-file `refactor_rename_multi_file`.
-- **KV-cache efficiency stayed at 85.8% with 0 prefix invalidations:** Pinned Turn-0 `[Repo]` maps + append-only `[Repo delta]` + watermarked compaction kept warm TTFT at **0.208s** across all 30 runs.
+Key findings from the 7B sweep:
+- `routed` beat `direct` by +46.6 pp (73.3% vs 26.7%) with 0.0% fallback parses, solving 100% of `api_docstring` (2/2) and `helper_extract` (2/2), 80% of `bug_fix` (4/5), 67% of `type_hints` (2/3), and multi-file `refactor_rename_multi_file`.
+- Pinned Turn-0 repo maps, append-only structural deltas, and watermarked epoch compaction sustained an 85.8% KV-cache hit rate with 0 prefix invalidations and 0.208s mean TTFT.
 
-### On the stretch goal
+### 14B Scaling Run (`ollama / qwen2.5-coder:14b`, Colab L4 24GB, 15 runs)
 
-The original plan proposed a Go/gRPC layer for parallel multi-agent task splitting. On a
-single 6GB GPU, parallel agents contend for the same weights and KV cache, so there is no
-speedup to demonstrate — the result would be a negative one for uninteresting reasons.
+Generated directly from `traces/colab_scaling/` via `codeit eval --report-from traces/colab_scaling`. All 15 tasks ran in `direct` mode (`search_replace`, `max_steps=8`, `max_context_tokens=3500`, `constrain=True`) against Ollama serving `qwen2.5-coder:14b` on a Google Colab L4 GPU over a Cloudflare tunnel.
 
-A better target for the same amount of Go, on a bottleneck this project will have already
-measured: a **scheduling proxy in front of vLLM** — prefix-cache-aware routing (agent loops
-share long system-prompt prefixes, so routing by prefix is a real win), admission control
-under VRAM pressure, request queueing with per-task budgets, and metrics. Same systems
-depth, aimed at a bottleneck the traces prove exists.
+#### Model Summary
 
----
+| backend / model | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
+|---|---|---|---|---|---|---|
+| ollama / qwen2.5-coder:14b | 11/15 (73.3%) | 6.45 | 7221 | 34.81 | 21.0 | 12.2% |
 
-## Interactive Workbench (`codeit` / `codeit chat`)
+#### Pass Rate by Task Category
 
-Running bare `codeit` in a terminal (or `codeit chat --repo <path>`) launches an inline, Claude-Code/Aider-style workbench built on `prompt_toolkit` and `RichLoopUI`. Everything stays in normal terminal scrollback so diffs and answers remain copy-pasteable over SSH/tmux.
+| category | pass@1 | iters_to_pass | tok/task | wall_s | tok/s | fallback% |
+|---|---|---|---|---|---|---|
+| api_docstring | 2/2 (100.0%) | 7.50 | 8148 | 42.06 | 21.0 | 13.3% |
+| bug_fix | 4/5 (80.0%) | 4.00 | 3360 | 22.00 | 20.7 | 15.0% |
+| helper_extract | 1/2 (50.0%) | 9.00 | 9584 | 39.36 | 21.8 | 6.2% |
+| refactor | 1/3 (33.3%) | 9.00 | 10093 | 43.74 | 21.0 | 12.0% |
+| type_hints | 3/3 (100.0%) | 7.33 | 8591 | 39.35 | 20.8 | 13.6% |
 
-```bash
-# Start interactive mode in the current git repository
-codeit
+#### Failure Taxonomy (4 Failed Runs)
 
-# Target another repo or resume the latest saved chat for that repo
-codeit chat --repo /path/to/repo
-codeit chat --repo /path/to/repo --resume
-```
+| category | count | share |
+|---|---|---|
+| loop | 2 | 50.0% |
+| hallucinated_api | 1 | 25.0% |
+| wrong_logic | 1 | 25.0% |
 
-**Core interactive features:**
-- **Live model discovery & cold-start auto-context:** `/model` probes Ollama (`/api/tags` + `/api/ps`) and vLLM (`/v1/models`), badges VRAM-loaded models, warns above the 6GB VRAM budget, and preloads cold Ollama models with a zero-token `/api/generate` call so Turn 0 immediately sees the true server-allocated context window.
-- **Inline completions:** Type `/` for the slash-command dropdown or `@` anywhere in a prompt to tab-complete repository file paths (automatically stripped of `@` on valid repo paths before reaching the model).
-- **Checkpoint-safe multi-turn editing:** Before each edit turn, `Workspace.create_checkpoint()` snapshots the working tree via a temporary `GIT_INDEX_FILE` + `git write-tree` (never touching `.git/index` or `git stash`). If Turn 2 fails or is cancelled with `Ctrl-C`, rollback restores only Turn 2 while keeping Turn 1's accepted edits intact.
-- **Post-task diff review & active-model commits:** After each successful edit turn, review the colored diff and choose **Commit**, **Keep uncommitted & continue chatting**, **View full diff**, or **Revert**. Commit messages are drafted by the **currently loaded model** (`prompts/commit_msg_v1.txt`, avoiding 6GB VRAM model swaps), include every pending uncommitted turn's instruction + cumulative diff, trace a `CommitEvent` record, and stage strictly session-modified files so stray untracked files are never swept into commits.
-- **Persistent multi-chat sessions & per-chat `/verify`:** Chats persist atomically under `~/.local/state/codeit/sessions/` (outside target repos) with per-session verification commands and a dirty-tree switch guard (`Commit / Stash session files / Keep dirty / Cancel`).
-- **Two-stage read-only `/ask` + router auto-routing:** Read-only Q&A separates constrained `read_file`/`search` gathering (Stage 1) from live-streamed unconstrained Markdown synthesis (Stage 2) on the same KV-cached prefix. In `routed` mode, pure questions (*"explain main.py"*, *"why does X fail?"*) auto-route to `ask` (with an edit-verb veto to prevent false positives), while explicit `/ask <question>` guarantees read-only execution unconditionally.
+#### Inference & KV-Cache Telemetry
+
+| backend / model | mean_ttft_s | decode_tok/s | cached_tok% | prefix_invalidations |
+|---|---|---|---|---|
+| ollama / qwen2.5-coder:14b | 0.583 | 25.3 | 87.7% | 0 |
+
+Key findings from the 14B scaling run:
+- `bad_edit_format` dropped to 0 even under `search_replace` (`direct` mode), confirming that exact-match edit reliability improves sharply between 7B and 14B.
+- `14b direct` solved 100% of `type_hints` (3/3) and `api_docstring` (2/2) and 80% of `bug_fix` (4/5). Two of the four failures were multi-file refactors (`refactor_dispatch_ops`, `refactor_to_dataclass`) that ran out of `max_steps=8`, and the other two hit `LoopGuard` (`extract_money_validator`, `fix_parser_bug`).
+- Prefix caching remained effective over the remote tunnel at 87.7% cached prompt tokens with 0 prefix invalidations, with higher TTFT (0.583s vs 0.208s locally) reflecting tunnel network latency plus larger-model prefill.
+
+## Design Decisions (`codeit` vs. Aider & OpenHands)
+
+| Dimension | Aider / OpenHands | `codeit` | Rationale |
+|---|---|---|---|
+| Edit formats | Aider selects a fixed format per frontier model | Pluggable `search_replace`, `udiff`, `whole_file` behind one protocol + context-aware auto-selection | Small-model edit reliability is empirical; `whole_file` wins on small files while `search_replace` handles large files (>25% context). |
+| Repo discovery | Aider injects a PageRank `tree-sitter` repo map every turn | Compact 3-tier `[Repo]` pinned at Turn 0 + 1-line tail `[Repo delta]` | Re-rendering the repo map at the front of the prompt every turn busts KV prefix caches on 6GB VRAM. |
+| Execution safety | OpenHands runs tools inside Docker containers | Accident containment in `run_command` + optional session-level Docker/Podman wrapper | Avoids per-command container overhead on trusted local repos while providing full OS isolation when needed. |
+| Observability | OpenHands multi-process typed event stream | Flat per-run JSONL (`traces/*.jsonl`) with `EvalOutcome` appended | Self-contained trace files make `jq` inspection, crash recovery, and offline table generation trivial with no database. |
+| Action grammar | Free-form tool calls or markdown code blocks | Single Pydantic-discriminated JSON action enforced via constrained decoding | Small models degrade on multi-action batches; schema constraints eliminate most formatting failures. |
+
+## Interactive Workbench
+
+Run `codeit` in a git repository (or `codeit chat --repo <path> --resume`) to open the inline `prompt_toolkit` shell. All output stays in normal terminal scrollback so diffs and answers remain copy-pasteable over SSH or tmux.
+
+- Type `/` for slash-command completion or `@` anywhere in a prompt to tab-complete repo file paths.
+- After each edit turn, inspect the colored diff and choose **Commit** (drafted by the currently loaded model to avoid 6GB VRAM model swaps, staging strictly session-modified files), **Keep uncommitted**, **View full diff**, or **Revert** (restores only the current turn's git checkpoint).
+- Persistent chat sessions live under `~/.local/state/codeit/sessions/` (outside target repos) with per-session `/verify` settings and dirty-tree switch guards.
 
 | Command | Action |
 |---|---|
-| `/ask <question>` | Force read-only two-stage Q&A (live-streamed Markdown answer, zero edits) |
-| `/model` | Pick backend (`ollama` / `vllm`), configure server URLs, and select from live models |
-| `/settings` | Interactive menu for mode, router backend, edit strategy, retrieval, verify, budgets |
-| `/verify [cmd \| off]` | Set or disable verification for the current chat session |
-| `/diff` · `/commit` · `/undo` | Inspect session diff, commit pending session files, or revert the last kept turn |
-| `/sessions` · `/new` · `/rename` · `/history` | Switch, create, rename, delete, or inspect persistent multi-chat sessions |
-| `/trace` · `/repo [path]` · `/help` · `/exit` | View last-run telemetry, switch target repo, show help, or exit |
+| `/ask <question>` | Force two-stage read-only Q&A (streamed Markdown answer, zero edits) |
+| `/model` | Select backend (`ollama` / `vllm`), configure URLs, and pick from live models |
+| `/settings` | Configure mode, router backend, edit strategy, retrieval, verify, and budgets |
+| `/verify [cmd \| off]` | Set or disable verification for the current session |
+| `/diff`, `/commit`, `/undo` | Inspect session diff, commit session files, or revert the last kept turn |
+| `/sessions`, `/new`, `/rename`, `/history` | Manage persistent multi-chat sessions |
+| `/trace`, `/repo [path]`, `/help`, `/exit` | View last-run telemetry, switch target repo, show help, or exit |
 
----
+## Scripting & Python API
 
-## Scripting Guide
+### Shell Automation
 
-`codeit` is designed to be easy to automate from both shell scripts and Python.
-
-### 1. Shell & Batch Automation
-
-Use `--plain` whenever stdout is captured or piped so Rich spinners and ANSI colors are suppressed and raw paths/Markdown are emitted cleanly:
+Pass `--plain` when capturing or piping stdout to disable Rich spinners and ANSI escape codes:
 
 ```bash
-# Single edit in a clean git repo (prints the trace path on stdout)
-TRACE_PATH=$(.venv/bin/codeit edit \
+# Single edit returning the JSONL trace path
+TRACE_PATH=$(codeit edit \
   --repo /path/to/repo \
   --mode routed \
   --verify "pytest -q" \
   --plain \
   "Fix the off-by-one bug in paginate.py")
 
-# Run a targeted subset of benchmark tasks and save a Markdown report
-.venv/bin/codeit eval \
-  --tasks fix_empty_input,add_type_hints_vec \
-  --mode routed \
-  --plain > report.md
+# Targeted eval subset exported to Markdown
+codeit eval --tasks fix_empty_input,add_type_hints_vec --mode routed --plain > report.md
 
-# Resumable overnight sweep + offline report regeneration
-.venv/bin/codeit eval --sweep ablation --backend ollama --sweep-dir traces/my-sweep --resume --plain
-.venv/bin/codeit eval --report-from traces/my-sweep --plain > ablation.md
+# Inspect trace steps with jq
+jq -c 'select(.type == "step") | {step, action: .parsed_action.action, ok: .tool_result.ok, ttft_s, decode_tok_s, cached_tokens}' "$TRACE_PATH"
 ```
 
-**Key flags for scripts:**
-- `--mode {direct,routed}` + `--router-backend {heuristic,llm}`: opt into task-specific prompt/preset routing.
-- `--edit-strategy {search_replace,udiff,whole_file}`: override the edit format (e.g. `whole_file` for small files on 3B models, `search_replace` for larger files).
-- `--verify-on {done,edit}`: when to run `--verify` (`done` [default] verifies once edits finish and the model emits `done`; `edit` verifies eagerly after every `edit_file`).
-- `--max-steps`, `--max-edit-retries`, `--max-total-tokens` (optional hard cap; defaults to `max_steps × 0.75 × max_context_tokens`), `--max-wall-time`, `--max-context-tokens`: enforce hard resource bounds per run.
-- `--no-stream` / `--no-adaptive-max-tokens`: toggle Phase 7 optimizations for controlled comparisons.
-- `--plain`: disable Rich UI and emit raw pipe-friendly output.
+Common CLI flags: `--mode {direct,routed}`, `--router-backend {heuristic,llm}`, `--edit-strategy {search_replace,udiff,whole_file}`, `--verify-on {done,edit}`, `--max-steps`, `--max-edit-retries`, `--max-total-tokens`, `--max-wall-time`, `--max-context-tokens`, `--no-constrain`, `--no-stream`, `--no-adaptive-max-tokens`, and `--plain`.
 
-### 2. Python API
-
-You can drive the loop, backends, eval runner, and trace analyzer directly from Python:
+### Python API
 
 ```python
 from pathlib import Path
 from codeit.harness.budget import BudgetConfig
 from codeit.harness.loop import run_model_loop
 from codeit.harness.trace import End, Step, read_trace
-from codeit.eval import classify_trace_file, format_sweep_report, run_eval
 from codeit.llm import OllamaBackend
 
-backend = OllamaBackend(model="qwen2.5-coder:3b")
+backend = OllamaBackend(model="qwen2.5-coder:7b")
 try:
     trace_path = run_model_loop(
         "Fix average() in stats.py so it returns 0.0 on an empty list.",
@@ -487,38 +351,81 @@ steps = [r for r in records if isinstance(r, Step)]
 print(f"status={end.status}, steps={len(steps)}")
 ```
 
-### 3. Inspecting Traces with `jq`
+## Docker & Podman
 
-Every run writes a self-contained JSONL file (`Header`, `Step*`, `End`, and `EvalOutcome` on eval runs):
+`codeit` includes a multi-stage `Dockerfile`, `compose.yaml`, and a `scripts/codeit-docker` wrapper supporting both Docker and rootless Podman. The image bundles Python 3.12, `git`, `pytest`, `ruff`, and all 15 eval fixtures, connecting to Ollama/vLLM on the host or over a remote tunnel (see `cloudflare-tunnel/codeit_proxy.ipynb` for Colab L4 serving).
 
 ```bash
-# View run config and final status
-jq 'select(.type == "header" or .type == "end" or .type == "eval")' traces/<run>.jsonl
+# Build the harness image
+docker build -t codeit:local .
 
-# Summarize per-step action, TTFT, decode tok/s, and prefix cache hits
-jq -c 'select(.type == "step") | {step, action: .parsed_action.action, ok: .tool_result.ok, ttft_s, decode_tok_s, cached_tokens, guard_event}' traces/<run>.jsonl
+# Launch interactive mode against the current repository (connects to host Ollama)
+./scripts/codeit-docker
+
+# Point at a remote Ollama/vLLM endpoint (e.g. Cloudflare tunnel)
+CODEIT_OLLAMA_URL="https://<tunnel>.trycloudflare.com" ./scripts/codeit-docker
+
+# Run headless edit or eval commands (auto-disables TTY when piped)
+./scripts/codeit-docker edit --verify "pytest -q" --plain "Fix paginate.py"
+./scripts/codeit-docker eval --tasks fix_empty_input --plain
 ```
 
----
+`scripts/codeit-docker` automatically maps host UID/GID (`--userns=keep-id` on Podman, `--user uid:gid` on Docker), disables SELinux container relabeling (`--security-opt label=disable`) on enforcing hosts, mounts `$PWD` at `/workspace/<repo-name>` to keep multi-repo sessions isolated in the persistent `codeit-state` volume, and forwards host git identity for `/commit`.
 
-## Repo Structure
+## Remote GPU Serving (Colab + Cloudflare Tunnel)
 
+To run larger models (such as `qwen2.5-coder:14b`) without local VRAM limits, open `cloudflare-tunnel/codeit_proxy.ipynb` on a Google Colab GPU runtime (for example, NVIDIA L4 24GB). The notebook starts Ollama with `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_FLASH_ATTENTION=1`, and an 8k to 16k context window, then exposes it over a temporary `trycloudflare.com` URL:
+
+```bash
+export CODEIT_OLLAMA_URL="https://<your-tunnel>.trycloudflare.com"
+export CODEIT_OLLAMA_MODEL="qwen2.5-coder:14b"
+
+codeit
+# Or run an eval sweep against the remote endpoint
+codeit eval --sweep models --backend ollama --model qwen2.5-coder:14b --sweep-dir traces/colab_scaling
 ```
+
+## Configuration & Environment Variables
+
+Interactive preferences and per-repo `/verify` defaults persist atomically at `$XDG_CONFIG_HOME/codeit/config.json` (default: `~/.config/codeit/config.json`). Chat sessions persist under `$XDG_STATE_HOME/codeit/sessions/` (default: `~/.local/state/codeit/sessions/`).
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `CODEIT_OLLAMA_URL` | Ollama server base URL | `http://127.0.0.1:11434` |
+| `CODEIT_OLLAMA_MODEL` | Default Ollama model ID | `qwen2.5-coder:3b` |
+| `CODEIT_VLLM_URL` | vLLM server base URL | `http://127.0.0.1:8000` |
+| `CODEIT_VLLM_MODEL` | Default vLLM model ID | `Qwen/Qwen2.5-Coder-3B-Instruct-AWQ` |
+| `CODEIT_TRACE_DIR` | Output directory for batch `edit`/`eval` JSONL traces | `./traces` |
+| `XDG_CONFIG_HOME` | Base directory for saved user config | `~/.config` |
+| `XDG_STATE_HOME` | Base directory for chat sessions and interactive traces | `~/.local/state` |
+
+## Repository Structure
+
+```text
 src/codeit/
 ├── harness/          # loop, budgets, router, context, guards, sessions, commit, config, trace
-├── llm/              # vLLM + Ollama OpenAI-compat clients + live model discovery
-├── actions/          # Pydantic action schema (edit + read-only) + parser/fallback
+├── llm/              # OpenAI-compat SSE clients (Ollama, vLLM) and live model discovery
+├── actions/          # Pydantic discriminated action schemas and fallback parser
 ├── tools/            # workspace checkpoints, repo_map, read, retrieval, search, run
-│   └── edits/        # pluggable edit strategies + AST/symbol validation
-├── ui/               # typed EventSink, RichLoopUI, RichEvalUI, inline interactive shell
-├── prompts/          # versioned prompt templates (system, router, routes, ask, commit_msg)
-├── eval/
-│   ├── tasks/        # 15 benchmark fixtures (git repos + oracles)
-│   ├── runner.py
-│   ├── sweep.py
-│   ├── taxonomy.py
-│   └── report.py
+│   └── edits/        # search_replace, udiff, whole_file, AST and symbol validation
+├── ui/               # EventSink protocol, RichLoopUI, RichEvalUI, interactive shell
+├── prompts/          # versioned prompt templates (system, router, routes, ask, commit)
+├── eval/             # 15 git task fixtures, runner, OFAT sweep, failure taxonomy, reports
 └── cli.py
-tests/                # offline harness unit tests (150+ tests, no live server required)
-traces/               # JSONL run logs (gitignored; interactive traces default to ~/.local/state/codeit/traces)
+cloudflare-tunnel/
+└── codeit_proxy.ipynb # Colab L4 + Ollama + cloudflared remote serving notebook
+scripts/codeit-docker  # Docker/Podman wrapper script
+Dockerfile             # multi-stage Python 3.12-slim harness image
+compose.yaml           # harness-only Compose definition
+tests/                 # 159 offline unit tests + 10 @pytest.mark.live tests
+```
+
+## Development
+
+Unit tests run completely offline without a live LLM server (using `httpx.MockTransport` and stub backends):
+
+```bash
+pytest -m "not live"          # offline unit tests (default)
+pytest -m live                # live integration tests (requires running Ollama/vLLM)
+ruff check . && ruff format . # lint and format
 ```

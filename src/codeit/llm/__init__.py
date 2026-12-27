@@ -9,8 +9,20 @@ from codeit.llm.discovery import (
     discover_vllm_models,
     format_model_choice,
 )
-from codeit.llm.ollama import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, OllamaBackend
-from codeit.llm.vllm import DEFAULT_VLLM_MODEL, DEFAULT_VLLM_URL, VllmBackend
+from codeit.llm.ollama import (
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_URL,
+    OllamaBackend,
+    default_ollama_model,
+    default_ollama_url,
+)
+from codeit.llm.vllm import (
+    DEFAULT_VLLM_MODEL,
+    DEFAULT_VLLM_URL,
+    VllmBackend,
+    default_vllm_model,
+    default_vllm_url,
+)
 
 __all__ = [
     "Backend",
@@ -25,6 +37,10 @@ __all__ = [
     "OllamaBackend",
     "OpenAICompatBackend",
     "VllmBackend",
+    "default_ollama_model",
+    "default_ollama_url",
+    "default_vllm_model",
+    "default_vllm_url",
     "discover_all_backends",
     "discover_ollama_models",
     "discover_vllm_models",

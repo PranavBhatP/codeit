@@ -1,0 +1,40 @@
+# Harness-only Compose setup for `codeit` (works with Docker Compose & Podman Compose).
+# Connects to Ollama/vLLM running on the host (via host.docker.internal) or to a
+# remote endpoint (e.g. Cloudflare tunnel) by setting CODEIT_OLLAMA_URL / CODEIT_VLLM_URL.
+#
+# Examples:
+#   docker compose build
+#   docker compose run --rm codeit
+#   CODEIT_OLLAMA_URL=https://<tunnel>.trycloudflare.com docker compose run --rm codeit
+#   CODEIT_REPO_DIR=/path/to/repo docker compose run --rm codeit edit --verify "pytest -q" "Fix bug"
+
+services:
+  codeit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: codeit:local
+    stdin_open: true
+    tty: true
+    # Allows bind-mounted repos on SELinux-enforcing Linux hosts (Fedora/RHEL) without
+    # relabeling host files; harmless no-op on non-SELinux hosts.
+    security_opt:
+      - "label=disable"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    working_dir: /workspace
+    volumes:
+      - "${CODEIT_REPO_DIR:-.}:/workspace"
+      - "codeit-state:/state"
+    environment:
+      CODEIT_OLLAMA_URL: "${CODEIT_OLLAMA_URL:-http://host.docker.internal:11434}"
+      CODEIT_VLLM_URL: "${CODEIT_VLLM_URL:-http://host.docker.internal:8000}"
+      CODEIT_OLLAMA_MODEL: "${CODEIT_OLLAMA_MODEL:-}"
+      CODEIT_VLLM_MODEL: "${CODEIT_VLLM_MODEL:-}"
+      GIT_AUTHOR_NAME: "${GIT_AUTHOR_NAME:-}"
+      GIT_AUTHOR_EMAIL: "${GIT_AUTHOR_EMAIL:-}"
+      GIT_COMMITTER_NAME: "${GIT_COMMITTER_NAME:-}"
+      GIT_COMMITTER_EMAIL: "${GIT_COMMITTER_EMAIL:-}"
+
+volumes:
+  codeit-state:

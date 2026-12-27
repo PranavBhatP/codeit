@@ -8,6 +8,7 @@ an extension. If a live server rejects it, that failure is traced as data.
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import httpx
@@ -16,6 +17,18 @@ from codeit.llm.base import OpenAICompatBackend
 
 DEFAULT_VLLM_URL = "http://127.0.0.1:8000"
 DEFAULT_VLLM_MODEL = "Qwen/Qwen2.5-Coder-3B-Instruct-AWQ"
+
+
+def default_vllm_url() -> str:
+    """Resolve the vLLM base URL from `CODEIT_VLLM_URL` or the local default."""
+    raw = os.environ.get("CODEIT_VLLM_URL", "").strip()
+    return raw.rstrip("/") if raw else DEFAULT_VLLM_URL
+
+
+def default_vllm_model() -> str:
+    """Resolve the vLLM model ID from `CODEIT_VLLM_MODEL` or the local default."""
+    raw = os.environ.get("CODEIT_VLLM_MODEL", "").strip()
+    return raw or DEFAULT_VLLM_MODEL
 
 
 class VllmBackend(OpenAICompatBackend):

@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Wrapper for running the containerized `codeit` harness under Docker or Podman.
+#
+# What this handles automatically:
+#   - Detects Docker vs Podman (including `docker` aliased to Podman)
+#   - Preserves host file ownership (`--userns=keep-id` on Podman, `--user uid:gid` on Docker)
+#   - Mounts the target repo at `/workspace/<repo-name>` so multi-repo sessions &
+#     per-repo `/verify` settings stay isolated per repository
+#   - Attaches `-it` only when connected to a TTY (so `--plain` pipes work cleanly)
+#   - Forwards host git identity (`user.name` / `user.email`) so `/commit` works
+#   - Routes default backend URLs to `host.docker.internal` while honoring explicit
+#     `CODEIT_OLLAMA_URL` / `CODEIT_VLLM_URL` overrides (e.g. Cloudflare tunnels)
+#
+# Environment knobs:
+#   CODEIT_IMAGE             Container image tag (default: codeit:local)
+#   CODEIT_REPO_DIR          Host repo to mount (default: current working directory)
+#   CODEIT_STATE_VOLUME      Named volume for /state (default: codeit-state)
+#   CODEIT_STATE_DIR         Host dir to bind-mount at /state instead of named volume
+#   CODEIT_CONTAINER_ENGINE  Force `docker` or `podman`
+#   CODEIT_OLLAMA_URL        Ollama URL (default: http://host.docker.internal:11434)
+#   CODEIT_VLLM_URL          vLLM URL (default: http://host.docker.internal:8000)
+#   CODEIT_OLLAMA_MODEL      Optional Ollama model override
+#   CODEIT_VLLM_MODEL        Optional vLLM model override
+
+set -euo pipefail
+
+if [[ -n "${CODEIT_CONTAINER_ENGINE:-}" ]]; then
+    ENGINE="${CODEIT_CONTAINER_ENGINE}"
+elif command -v docker >/dev/null 2>&1; then
+    ENGINE="docker"
+elif command -v podman >/dev/null 2>&1; then
+    ENGINE="podman"
+else
+    echo "codeit-docker: neither 'docker' nor 'podman' found in PATH" >&2
+    exit 1
+fi
+
+IS_PODMAN=0
+ENGINE_BIN="$(command -v "${ENGINE}")"
+ENGINE_REAL="$(readlink -f "${ENGINE_BIN}" 2>/dev/null || echo "${ENGINE_BIN}")"
+if [[ "$(basename "${ENGINE}")" == "podman" ]] \
+    || [[ "$(basename "${ENGINE_REAL}")" == "podman" ]] \
+    || "${ENGINE}" --version 2>&1 | grep -qi podman; then
+    IS_PODMAN=1
+fi
+
+IMAGE="${CODEIT_IMAGE:-codeit:local}"
+REPO_DIR="$(cd "${CODEIT_REPO_DIR:-$PWD}" && pwd)"
+REPO_NAME="$(basename "${REPO_DIR}")"
+CONTAINER_WORKDIR="/workspace/${REPO_NAME}"
+
+ARGS=(run --rm)
+
+# Attach TTY only when interactive so `codeit edit --plain` / `codeit eval --plain > out.md` work.
+if [[ -t 0 && -t 1 ]]; then
+    ARGS+=(-it)
+elif [[ ! -t 0 ]]; then
+    ARGS+=(-i)
+fi
+
+# Match host UID/GID so files edited by the agent are never owned by root on the host.
+if [[ "${IS_PODMAN}" -eq 1 ]]; then
+    ARGS+=(--userns=keep-id)
+else
+    ARGS+=(--user "$(id -u):$(id -g)")
+fi
+
+# On SELinux-enforcing Linux hosts (e.g. Fedora/RHEL), bind-mounted host repos fail with
+# EACCES unless relabeled (:z) or container SELinux labeling is disabled. Prefer
+# `label=disable` over `:z` so host file labels are never mutated and shared/FUSE mounts work.
+if command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce 2>/dev/null || true)" == "Enforcing" ]]; then
+    ARGS+=(--security-opt label=disable)
+fi
+
+ARGS+=(--add-host=host.docker.internal:host-gateway)
+
+# Mount target repo under /workspace/<repo-name> to avoid cross-repo session collisions.
+ARGS+=(-v "${REPO_DIR}:${CONTAINER_WORKDIR}" -w "${CONTAINER_WORKDIR}")
+
+# Persistent state (config, saved chats, prompt history, traces).
+if [[ -n "${CODEIT_STATE_DIR:-}" ]]; then
+    mkdir -p "${CODEIT_STATE_DIR}"
+    STATE_ABS="$(cd "${CODEIT_STATE_DIR}" && pwd)"
+    ARGS+=(-v "${STATE_ABS}:/state")
+else
+    ARGS+=(-v "${CODEIT_STATE_VOLUME:-codeit-state}:/state")
+fi
+
+# Backend URLs and optional overrides.
+OLLAMA_URL="${CODEIT_OLLAMA_URL:-http://host.docker.internal:11434}"
+VLLM_URL="${CODEIT_VLLM_URL:-http://host.docker.internal:8000}"
+ARGS+=(-e "CODEIT_OLLAMA_URL=${OLLAMA_URL}" -e "CODEIT_VLLM_URL=${VLLM_URL}")
+
+for var in CODEIT_OLLAMA_MODEL CODEIT_VLLM_MODEL CODEIT_TRACE_DIR TERM NO_COLOR; do
+    if [[ -n "${!var:-}" ]]; then
+        ARGS+=(-e "${var}=${!var}")
+    fi
+done
+
+# Forward git author/committer identity so interactive `/commit` works without mounting ~/.gitconfig.
+GIT_NAME="${GIT_AUTHOR_NAME:-$(git -C "${REPO_DIR}" config user.name 2>/dev/null || git config --global user.name 2>/dev/null || true)}"
+GIT_EMAIL="${GIT_AUTHOR_EMAIL:-$(git -C "${REPO_DIR}" config user.email 2>/dev/null || git config --global user.email 2>/dev/null || true)}"
+if [[ -n "${GIT_NAME}" ]]; then
+    ARGS+=(-e "GIT_AUTHOR_NAME=${GIT_NAME}" -e "GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-${GIT_NAME}}")
+fi
+if [[ -n "${GIT_EMAIL}" ]]; then
+    ARGS+=(-e "GIT_AUTHOR_EMAIL=${GIT_EMAIL}" -e "GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-${GIT_EMAIL}}")
+fi
+
+exec "${ENGINE}" "${ARGS[@]}" "${IMAGE}" "$@"

@@ -29,7 +29,11 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-codeit = ["prompts/*.txt"]
+codeit = [
+    "prompts/*.txt",
+    "eval/tasks/*/*",
+    "eval/tasks/*/*/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
